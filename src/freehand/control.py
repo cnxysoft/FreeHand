@@ -100,7 +100,8 @@ class HistoryIndex:
     """
     LINES = 420
     BYTES = 512 * 1024
-    TURNS = 32
+    # Small enough that the browser keeps a bounded live page. The earlier button pages through the rest.
+    TURNS = 8
 
     def __init__(self) -> None:
         self.lock = threading.Lock()

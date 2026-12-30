@@ -92,6 +92,7 @@ const view = {
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], sidebar: null,
+  liveCount: 0, liveStamp: 0,
   asks: new Map(),                 // what each request that did not wait asked, by its id: see lateReply
   busyIds: null, changes: null, retry: null, retryTimer: null, retrySettle: null, callNodes: new Set(),
   assetTicket: "", assetTimer: null,
@@ -784,6 +785,7 @@ function followScroll() {
   else if (fromBottom() < 24) { view.stuck = true; view.unseenContent = false; }
   lastScrollTop = log.scrollTop;
   syncLatest();
+  if (view.stuck) maybeRefreshLive();                // A reader who returns to the newest turn can resume trimming.
 }
 
 function add(node, where) {
@@ -1954,6 +1956,7 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (!view.replaying) view.liveStamp += 1;
   // A live stream can change the log independently of the last journal snapshot.
   if (!view.replaying && !["external", "hello", "idle", "flags", "suggestion"].includes(ev.type)) view.replayed = null;
   if (ev.type === "user") {
@@ -1964,6 +1967,7 @@ function show(ev) {
       if (view.userMessages.has(key)) return;
       view.userMessages.add(key);
     }
+    if (!view.replaying) view.liveCount += 1;
   }
   if (!view.replaying && !nearBottom() && (ev.delta || ev.text || ev.type.startsWith("tool_"))
       && ["text", "assistant", "user", "tool_start", "tool_end", "tool_output", "reasoning"].includes(ev.type)) {
@@ -1977,6 +1981,81 @@ function show(ev) {
   const busy = atWork(view.state);
   if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
+  // Wait for an idle boundary. Starting a background read when the user event bumps the count sees the
+  // previous idle state, then every delta makes that read stale before the turn has finished.
+  if (!view.replaying && (ev.type === "turn_end" || ev.type === "idle")) maybeRefreshLive();
+}
+
+// The open page has to stay a window, not a copy of the whole journal. At the server's recent-page turn
+// cap, drop its oldest turns after an idle turn; the earlier button still reaches the rest. Rebuilding the
+// whole page here made Chromium retain native memory and slow down even after every old node was collected.
+const LIVE_TURNS = 8;
+let liveRefresh = null;
+
+function evictLiveTurns(history, older, previews) {
+  const first = history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n));
+  const boundary = first && [...log.children].find((node) => node.matches(".you:not(.queued)")
+    && node.dataset.n === String(first.n));
+  if (!boundary) return false;
+  for (let node = log.firstChild; node && node !== boundary;) {
+    const next = node.nextSibling;
+    node.remove();
+    node = next;
+  }
+  if (older) log.prepend(earlierButton(older, previews));
+  view.replayed = history;
+  view.liveCount = 0;
+  view.callNodes = new Set([...view.callNodes].filter((node) => node.isConnected));
+  for (const ev of history) {
+    if (ev.type !== "user") continue;
+    const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
+      : Number.isSafeInteger(ev.seq) ? `event:${ev.seq}` : null;
+    if (key !== null) view.userMessages.add(key);
+  }
+  timelineNav.refresh();                               // This state indexes old nodes by position, not identity.
+  findAgain();                                         // Its Ranges would otherwise keep removed text alive.
+  toBottom();
+  return true;
+}
+
+function maybeRefreshLive() {
+  if (!view.liveCount || view.liveCount < LIVE_TURNS || view.replaying || !view.session || !view.state
+      || atWork(view.state) || !nearBottom() || view.retry || view.sending || view.editing || view.text
+      || view.tool || view.paced.size || view.waiting.length || view.stream?.readyState !== 1) return;
+  if (liveRefresh?.load === sessionLoad) return;
+  const load = sessionLoad, id = view.session, stream = view.stream, stamp = view.liveStamp;
+  const token = liveRefresh = { load };
+  const safe = () => load === sessionLoad && view.session === id && view.stream === stream
+    && view.liveStamp === stamp && !view.replaying && !atWork(view.state) && nearBottom() && !view.retry
+    && !view.sending && !view.editing && !view.text && !view.tool && !view.paced.size
+    && !view.waiting.length && view.liveCount >= LIVE_TURNS;
+  void (async () => {
+    let retry = false, failed = false;
+    try {
+      const data = await api(`/api/sessions/${id}?history=recent`);
+      if (liveRefresh === token && safe()) {
+        if (!Array.isArray(data.history) || !data.state) {
+          failed = true;                              // Do not spin on an unexpected answer; a later turn can retry.
+        } else {
+          if (!data.older) {
+            // The server still has only this page: try again after the next idle turn.
+            view.liveCount = LIVE_TURNS - 1;
+          } else if (!evictLiveTurns(data.history, data.older, data.previews || [])) {
+            drawHistory(data.history, atWork(data.state), data.older, data.previews, false);
+          }
+          setState(data.state);
+        }
+      }
+    } catch {
+      failed = true;
+      // A failed background refresh leaves the current page in place; a later idle turn can try again.
+    } finally {
+      if (liveRefresh === token) liveRefresh = null;
+      retry = !failed && load === sessionLoad && view.liveCount >= LIVE_TURNS && !view.replaying
+        && Boolean(view.state) && !atWork(view.state) && nearBottom();
+    }
+    if (retry) setTimeout(maybeRefreshLive, 0);       // An event during the read made that snapshot stale.
+  })();
 }
 
 function showEvent(ev) {
@@ -2491,6 +2570,7 @@ function followHistory(history, busy) {
 
 function drawHistory(history, busy = false, older = null, previews = [], arriving = true) {
   view.replayed = history;
+  view.liveCount = 0;
   backlog.at = -1;
   clearTimeout(view.retryTimer);
   clearTimeout(view.retrySettle);
@@ -4600,6 +4680,7 @@ function clearSession(loading = false, going = null) {
   clearTimeout(view.retrySettle);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null, replayed: null,
     text: null, tool: null, group: null, waiting: [],
+    liveCount: 0, liveStamp: 0,
                        userMessages: new Set(), sent: [], workDescription: "", asks: new Map() });
   bringDraft();
   setWorking(false);
@@ -7555,7 +7636,7 @@ for (const node of [log, $("drawer-body")]) {
 }
 log.addEventListener("scroll", followScroll);
 initPanelResize();
-conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
+const timelineNav = conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
 for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
   const button = event.target.closest("[data-copy], [data-wrap], [data-md-view]");
   if (!button) return;

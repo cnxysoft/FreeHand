@@ -24,7 +24,7 @@ import pytest
 
 from browser_ui import review_screenshots
 from fakes import FakeResponses, call, say
-from freehand import server, session
+from freehand import control, server, session
 from freehand.runtime import providers, wsclient
 
 
@@ -586,7 +586,12 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
                 f.write(json.dumps({"ts": ts + i * 3 + 2, "kind": "turn_end"}) + "\n")
 
         chrome_page.navigate(f"{server.address(httpd, hub)}#{c.dir.name}")
-        chrome_page.wait_for("document.querySelectorAll('.say:not(.think)').length >= 25", timeout=15)
+        chrome_page.wait_for("document.querySelectorAll('.say:not(.think)').length > 0", timeout=15)
+        while chrome_page.eval("document.querySelectorAll('.say:not(.think)').length") < 25:
+            before = chrome_page.eval("document.querySelectorAll('.say:not(.think)').length")
+            chrome_page.eval("document.querySelector('.earlier').click()")
+            chrome_page.wait_for(f"document.querySelectorAll('.say:not(.think)').length > {before}", timeout=15)
+        assert chrome_page.eval("document.querySelectorAll('.say:not(.think)').length") == 25
 
         # 1. Zero horizontal overflow across desktop, split-screen, and narrow viewports; narrow Settings scrolls.
         for w, h in ((1280, 860), (740, 700), (390, 844)):
@@ -658,6 +663,106 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
         assert ime["popupOpen"] is True and ime["afterPopupIme"] == "/he"
         assert ime["titleStillEditing"] is True
 
+        assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
+        assert not chrome_page.console_errors, f"Console errors: {chrome_page.console_errors}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+def test_web_e2e_live_turns_stay_in_a_bounded_history_window(tmp_path, isolated_home, chrome_page):
+    """A completed live turn evicts older page nodes in place while the earlier button reaches the rest."""
+    history_page = control.HistoryIndex.TURNS
+    assert history_page <= 32
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        journal = c.dir / "log" / "journal.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+
+        def add_journal(i):
+            ts = 1700000000.0 + i * 3
+            with journal.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": ts, "kind": "user", "text": f"synthetic question {i}"}) + "\n")
+                f.write(json.dumps({"ts": ts + 1, "kind": "assistant",
+                                    "text": f"# reply {i}\n\nbody with **bold** and code\n"}) + "\n")
+                f.write(json.dumps({"ts": ts + 2, "kind": "turn_end"}) + "\n")
+            c.mine()                                   # this controller made the write; it is not another process
+
+        def live_turn(i):
+            add_journal(i)
+            c.emit({"type": "user", "text": f"synthetic question {i}", "n": i})
+            c.emit({"type": "model_call", "turn": i})
+            c.emit({"type": "assistant", "text": f"# reply {i}\n\nbody with **bold** and code\n"})
+            c.emit({"type": "turn_end", "status": "replied", "summary": "", "turn": i})
+            c.emit({"type": "idle", "state": c.state()})  # as after a real finished turn: state says not busy now
+            chrome_page.wait_for(f"document.getElementById('log').textContent.includes('reply {i}')"
+                                 " && view.paced.size === 0")
+
+        chrome_page.navigate(f"{server.address(httpd, hub)}#{c.dir.name}")
+        chrome_page.wait_for("document.querySelectorAll('.you').length === 0 && Boolean(view.state)"
+                             " && view.stream?.readyState === 1")
+        for i in range(history_page):
+            live_turn(i)
+
+        # Exactly one server page: there is nothing to evict yet, and the next idle turn retries the trim.
+        chrome_page.wait_for(f"view.liveCount === {history_page - 1}"
+                             f" && document.querySelectorAll('.you').length === {history_page}")
+        assert chrome_page.eval("!document.querySelector('.earlier')")
+        chrome_page.eval("window.__gone = document.querySelector('.you[data-n=\"0\"]');"
+                         "window.__kept = document.querySelector('.you[data-n=\"1\"]')")
+
+        live_turn(history_page)
+        chrome_page.wait_for(f"view.liveCount === 0 && document.querySelectorAll('.you').length === {history_page}"
+                             " && Boolean(document.querySelector('.earlier'))")
+        assert chrome_page.eval("window.__kept === document.querySelector('.you[data-n=\"1\"]')"
+                                " && window.__kept.isConnected")
+        assert chrome_page.eval("!window.__gone.isConnected")
+        assert chrome_page.eval("document.querySelector('.earlier').previews.length === 1")
+        assert chrome_page.eval(f"view.replayed.length === {history_page * 3}")  # only complete retained turns
+        assert chrome_page.eval("view.sent.includes('synthetic question 0') && view.userMessages.has('turn:0')")
+
+        # The timeline's turn index is rebuilt, not left pointing at the detached turns it held by position.
+        chrome_page.wait_for("Boolean(document.querySelector('.timeline-mark[data-start=\"0\"]'))")
+        chrome_page.eval("document.querySelector('.timeline-mark[data-start=\"0\"]').click()")
+        chrome_page.wait_for("document.activeElement?.dataset.n === '0'"
+                             " && document.getElementById('log').textContent.includes('reply 0')")
+        assert chrome_page.eval(f"window.__kept.isConnected"
+                                f" && document.querySelectorAll('.you').length === {history_page + 1}")
+        chrome_page.eval("toBottom()")
+        for i in range(history_page + 1, history_page * 2 + 1):
+            live_turn(i)
+            if i == history_page + 1:
+                chrome_page.eval("window.__keptNext = document.querySelector('.you[data-n=\"9\"]')")
+
+        # The next automatic trim keeps the newest nodes and puts the older turns back behind an earlier button.
+        trimmed = chrome_page.eval(f"""new Promise((resolve) => {{
+            const until = Date.now() + 10000;
+            const check = () => {{
+                if (view.liveCount === 0 && document.querySelectorAll('.you').length === {history_page}
+                    && Boolean(document.querySelector('.earlier'))) resolve(true);
+                else if (Date.now() < until) setTimeout(check, 25);
+                else resolve(false);
+            }};
+            check();
+        }})""")
+        assert trimmed
+        assert chrome_page.eval("window.__keptNext === document.querySelector('.you[data-n=\"9\"]')"
+                                " && window.__keptNext.isConnected")
+        assert chrome_page.eval("!window.__kept.isConnected")
+        assert chrome_page.eval("!document.getElementById('log').textContent.includes('reply 0')")
+        assert chrome_page.eval(f"document.querySelector('.earlier').previews.length === {history_page + 1}")
+
+        # The earlier button still reaches the rest, one server page at a time.
+        chrome_page.eval("document.querySelector('.earlier').click()")
+        chrome_page.wait_for(f"document.getElementById('log').textContent.includes('reply {history_page}')")
+        assert chrome_page.eval("Boolean(document.querySelector('.earlier'))")
+        assert chrome_page.eval("!document.getElementById('log').textContent.includes('reply 0')")
+        chrome_page.eval("document.querySelector('.earlier').click()")
+        chrome_page.wait_for("document.getElementById('log').textContent.includes('reply 0')")
+        assert chrome_page.eval("view.liveCount === 0 && window.__keptNext.isConnected")
+        assert len(journal.read_text(encoding="utf-8").splitlines()) == (history_page * 2 + 1) * 3
         assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
         assert not chrome_page.console_errors, f"Console errors: {chrome_page.console_errors}"
     finally:

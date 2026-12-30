@@ -198,6 +198,18 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     placePreview();
   }
   function schedule() { if (!frame) frame = requestAnimationFrame(update); }
+  function refresh() {
+    // A live-window eviction removes the first turns: the same number of messages remain, so comparing nodes
+    // by index would keep every detached turn here. Drop the index and its preview before rebuilding it.
+    cancelJump();
+    hide();
+    dirty = true;
+    turns = [];
+    firstLoaded = 0;
+    active = -1;
+    shape = "";
+    schedule();
+  }
   rail.addEventListener("keydown", (event) => {
     const buttons = [...marks.children], index = buttons.indexOf(document.activeElement);
     let next;
@@ -239,4 +251,5 @@ function conversationTimeline(log, beforeJump, loadThrough) {
   log.addEventListener("load", schedule, true);
   log.addEventListener("toggle", schedule, true);
   schedule();
+  return { refresh };
 }

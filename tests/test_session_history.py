@@ -121,8 +121,14 @@ def test_only_visible_tool_outputs_are_read(client, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'read_text', watch)
     status, page = client.request(f'/api/sessions/{d.name}?history=recent')
     assert status == 200 and page['older']
-    status, sent = client.request(f'/api/sessions/{d.name}?history=sent&before=' + page['older'])
-    assert status == 200 and sent['sent'][0] == 'First' and 'history' not in sent
+    before = page['older']
+    while before:
+        status, sent = client.request(f'/api/sessions/{d.name}?history=sent&before=' + before)
+        assert status == 200 and 'history' not in sent
+        before = sent['older']
+        if sent['sent'][0] == 'First':
+            break
+    assert sent['sent'][0] == 'First'
 
 
 def test_oversized_turn_stays_whole_and_incomplete_result_is_retried(tmp_path):
