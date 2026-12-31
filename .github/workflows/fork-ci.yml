@@ -1,0 +1,118 @@
+name: Fork CI
+
+on:
+  push:
+    branches: [fork]
+  pull_request:
+    branches: [fork]
+  workflow_dispatch:
+    inputs:
+      build_windows:
+        description: Also build and smoke-test the Windows x64 development directory (fork only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The called ci.yml manages its own ci-* group. Do not cancel the caller from the callee.
+concurrency:
+  group: fork-checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  # Upstream CI already listens to pull_request. Reuse it for fork pushes and manual runs only.
+  upstream:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/fork'
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    name: Windows live history
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - name: Reject manual runs on other refs
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/fork'
+        run: throw 'Select the fork branch.'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked --extra dev --python 3.10
+      - run: uv run --no-sync python .github/scripts/ci.py chrome
+      - name: Exercise live history with the real browser and a local fake provider
+        run: >-
+          uv run --no-sync pytest -q --require-browser --junitxml=test-results/fork-windows.xml
+          tests/test_web_mixed_review.py
+          tests/test_web_steer_keys.py
+          tests/test_web_steer_review.py
+          tests/test_web_card_review.py
+          tests/test_web_e2e.py::test_web_e2e_live_turns_stay_in_a_bounded_history_window
+          tests/test_web_e2e.py::test_web_e2e_another_writer_also_folds_the_live_window
+          tests/test_web_timeline.py::test_refresh_removes_old_marks_before_rebuilding_them
+          tests/test_web_suggestions.py::test_placeholder_and_description_follow_suggestion_state_through_edits_ime_busy_and_attachments
+          tests/test_session_history.py::test_recent_page_size_is_explicit_and_only_for_the_opening_page
+      - name: No silent skips in the downstream gate
+        shell: python
+        run: |
+          from xml.etree import ElementTree as ET
+          cases = ET.parse('test-results/fork-windows.xml').findall('.//testcase')
+          missing = [c.get('name') for c in cases if c.find('skipped') is not None]
+          print(f'Windows live history: {len(cases)} cases; skipped: {missing}')
+          if not cases or missing:
+              raise SystemExit('Every selected downstream test must run')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fork-windows-junit
+          path: test-results/fork-windows.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  package:
+    name: Windows x64 development artifact
+    needs: [upstream, windows]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fork' && inputs.build_windows
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      UV_PYTHON: '3.12'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked
+      - run: npm ci
+        working-directory: desktop
+      # Uses the project's dev-app.js: --dir and freehandDevelopment=true. Never publish.
+      - run: npm run app -- --publish never
+        working-directory: desktop
+      - name: Smoke test the bundled app, not the source checkout
+        shell: pwsh
+        run: |
+          $dir = Resolve-Path 'desktop/dist/win-unpacked'
+          $exe = Join-Path $dir 'Freehand.exe'
+          $env:FREEHAND_BIN = Join-Path $dir 'resources/freehand/freehand.exe'
+          if (!(Test-Path $env:FREEHAND_BIN)) { throw 'Bundled CLI missing' }
+          $env:FREEHAND_DESKTOP_SMOKE = '1'
+          $env:FREEHAND_DESKTOP_SHOT = Join-Path $env:RUNNER_TEMP "fh-$([guid]::NewGuid()).png"
+          $p = Start-Process -FilePath $exe -PassThru
+          if (!$p.WaitForExit(120000)) { $p.Kill($true); throw 'Desktop smoke timed out' }
+          if ($p.ExitCode -ne 0) { throw "Desktop smoke failed: $($p.ExitCode)" }
+          if ((Get-Item -LiteralPath $env:FREEHAND_DESKTOP_SHOT -ErrorAction Stop).Length -lt 1024) { throw 'No rendered window' }
+          Set-Content -LiteralPath (Join-Path $dir 'FORK-COMMIT.txt') -Value $env:GITHUB_SHA
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: FreeHand-fork-win-x64-dev-${{ github.sha }}
+          path: desktop/dist/win-unpacked/
+          if-no-files-found: error
+          retention-days: 7
