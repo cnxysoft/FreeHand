@@ -18,6 +18,11 @@
 
 # Freehand
 
+> **Fork 说明（`cnxysoft/FreeHand` · 默认分支 `fork`）**
+> `main` 固定在 [微软上游 v0.2.2](https://github.com/microsoft/FreeHand/releases/tag/v0.2.2)，仅在采用下一版本时同步；
+> `fork` 基于同一版本，重点改善长会话中滚动、缩放与实时消息的显示，只回收页面节点，不删会话历史、不压缩模型上下文。
+> 详见 [下游修改及更新日志](FORK_CHANGELOG.md)。下文官方 Releases、下载和安装命令不会安装此分支的改动。
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand 属于 AgentOpt 系列**，覆盖智能体系统的各个部分：[SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**。详见 [AgentOpt 系列主页](https://microsoft.github.io/SkillOpt/agentopt/)。
 <!-- agentopt-series-line:end -->

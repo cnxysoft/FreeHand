@@ -17,6 +17,12 @@
 
 # Freehand
 
+> **Fork notice (`cnxysoft/FreeHand` · default branch `fork`)**
+> `main` is pinned to [upstream v0.2.2](https://github.com/microsoft/FreeHand/releases/tag/v0.2.2) and advances only
+> when we adopt a new release. `fork` builds on that same release and focuses on long-session responsiveness and
+> live message rendering without deleting history or compacting model context. See [fork changes](FORK_CHANGELOG.md).
+> The upstream installers and release links below do not include these patches.
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->
