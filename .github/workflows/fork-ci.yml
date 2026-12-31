@@ -11,6 +11,10 @@ on:
         description: Also build and smoke-test the Windows x64 development directory (fork only)
         type: boolean
         default: false
+      build_installer:
+        description: Also build and test the downstream x64 NSIS installer (same app ID; no publishing)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -75,9 +79,9 @@ jobs:
           retention-days: 7
 
   package:
-    name: Windows x64 development artifact
+    name: Windows x64 fork packages
     needs: [upstream, windows]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fork' && inputs.build_windows
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fork' && (inputs.build_windows || inputs.build_installer)
     runs-on: windows-2025
     timeout-minutes: 45
     env:
@@ -93,10 +97,28 @@ jobs:
       - run: uv sync --locked
       - run: npm ci
         working-directory: desktop
-      # Uses the project's dev-app.js: --dir and freehandDevelopment=true. Never publish.
-      - run: npm run app -- --publish never
+      # NSIS already creates win-unpacked. If both were requested, only compile once.
+      - name: Build unpacked development directory only
+        if: inputs.build_windows && !inputs.build_installer
+        run: npm run app -- --publish never
         working-directory: desktop
+      - name: Build the downstream NSIS candidate with automatic updates disabled
+        if: inputs.build_installer
+        shell: bash
+        run: |
+          npm run bundle:cli
+          ./node_modules/.bin/electron-builder --win nsis --x64 --publish never \
+            --config.extraMetadata.freehandDevelopment=true \
+            '--config.nsis.artifactName=Freehand-Setup-${version}.${ext}'
+        working-directory: desktop
+      - name: Test installation, same-package reinstall, settings, rendering and uninstall on a fresh runner
+        if: inputs.build_installer
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./.github/scripts/windows_installer.ps1
       - name: Smoke test the bundled app, not the source checkout
+        if: inputs.build_windows
         shell: pwsh
         run: |
           $dir = Resolve-Path 'desktop/dist/win-unpacked'
@@ -111,8 +133,34 @@ jobs:
           if ((Get-Item -LiteralPath $env:FREEHAND_DESKTOP_SHOT -ErrorAction Stop).Length -lt 1024) { throw 'No rendered window' }
           Set-Content -LiteralPath (Join-Path $dir 'FORK-COMMIT.txt') -Value $env:GITHUB_SHA
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: inputs.build_windows
         with:
           name: FreeHand-fork-win-x64-dev-${{ github.sha }}
           path: desktop/dist/win-unpacked/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Stage only the tested installer and record its source and hash
+        if: inputs.build_installer
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw desktop/package.json | ConvertFrom-Json).version
+          $file = Get-Item -LiteralPath "desktop/dist/Freehand-Setup-$version.exe" -ErrorAction Stop
+          $short = $env:GITHUB_SHA.Substring(0, 12)
+          $name = "Freehand-Fork-Setup-$version-$short.exe"
+          $dir = New-Item -ItemType Directory -Path 'fork-installer'
+          $path = Join-Path $dir.FullName $name
+          Copy-Item -LiteralPath $file.FullName -Destination $path -ErrorAction Stop
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Staged installer differs' }
+          "$hash  $name" | Set-Content -Encoding ascii -LiteralPath (Join-Path $dir.FullName 'SHA256SUMS.txt')
+          $env:GITHUB_SHA | Set-Content -Encoding ascii -LiteralPath (Join-Path $dir.FullName 'FORK-COMMIT.txt')
+          @('### Windows x64 downstream installer', "Source: $env:GITHUB_SHA", "File: $name", "SHA-256: $hash",
+            'Unsigned; shares app identity with upstream. Tested a same-candidate reinstall, not migration from the official package.') |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: inputs.build_installer
+        with:
+          name: FreeHand-fork-win-x64-installer-${{ github.sha }}
+          path: fork-installer/
           if-no-files-found: error
           retention-days: 7
