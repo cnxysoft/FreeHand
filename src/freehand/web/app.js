@@ -971,6 +971,12 @@ function waitingForAnswer() {
   return Boolean(view.state?.questions?.some((q) => q.wait));
 }
 
+// Waiting by ID carries no new questions. Use the original titles for the step and for a later receipt check.
+function withAskedTitles(args) {
+  if (!args?.request_id || !view.asks.has(args.request_id)) return args;
+  return { ...args, questions: view.asks.get(args.request_id).map((title) => ({ title })) };
+}
+
 // Tool descriptions are the model's words, not interface labels. Only a running step owns the line.
 function liveIsModelText() {
   return Boolean(!view.state?.stopping && !waitingForAnswer() && toolDescription(view.tool?.args));
@@ -993,10 +999,7 @@ function addTool(name, args) {
   const summary = el("summary");
   const description = name === "bash" ? toolDescription(args) : "";
   const asked = name === "request_user_input";
-  // Waiting by ID carries no new questions. Use the original titles here and in a later skip.
-  if (asked && args?.request_id && view.asks.has(args.request_id)) {
-    args = { ...args, questions: view.asks.get(args.request_id).map((title) => ({ title })) };
-  }
+  if (asked) args = withAskedTitles(args);
   const cmd = el("span", description || asked ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
   else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
@@ -2085,7 +2088,7 @@ function liveBoundary(history) {
   const first = history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n));
   if (!first) return null;
   const expected = history.slice(history.indexOf(first)).filter((ev) => ev.type === "user");
-  const rows = [...log.querySelectorAll(":scope > .you")];
+  const rows = [...log.querySelectorAll(":scope > .you:not([data-asked])")];
   const at = rows.findIndex((node) => !node.classList.contains("queued") && node.dataset.n === String(first.n));
   if (at < 0) return null;
   const actual = rows.slice(at);
@@ -2095,8 +2098,31 @@ function liveBoundary(history) {
 
 function liveWholePage(history) {
   const expected = history.filter((ev) => ev.type === "user");
-  const actual = [...log.querySelectorAll(":scope > .you")];
+  const actual = [...log.querySelectorAll(":scope > .you:not([data-asked])")];
   return actual.length === expected.length && actual.every((node, i) => sameUser(node, expected[i]));
+}
+
+// An answered request replaces its tool step with a user-side receipt. History has the answer pairs and enough
+// question text to identify what was rendered; a still-running, asked-on, stopped or refused request stays a step.
+function historyAskedReply(ev) {
+  if (ev.type !== "tool" || ev.name !== "request_user_input") return null;
+  return askedReply({ asked: true, args: withAskedTitles(ev.args || {}) }, ev);
+}
+
+function askedReceiptRendered(node, reply) {
+  const bubble = node.querySelector(":scope > .text.asked-reply");
+  if (!bubble || bubble.classList.contains("skipped") !== reply.skipped) return false;
+  const pairs = [...bubble.querySelectorAll(":scope > .asked-pair")];
+  const skips = bubble.querySelectorAll(":scope > .asked-skipped");
+  if (bubble.children.length !== pairs.length + skips.length || skips.length !== (reply.skipped ? 1 : 0)
+      || pairs.length !== reply.pairs.length) return false;
+  return pairs.every((pair, i) => {
+    const question = pair.querySelector(":scope > .asked-question");
+    const answer = pair.querySelector(":scope > .asked-answer");
+    return question?.textContent === reply.pairs[i].question
+      && (reply.pairs[i].answer ? answer?.textContent === reply.pairs[i].answer && pair.children.length === 2
+        : !answer && pair.children.length === 1);
+  });
 }
 
 // A snapshot at the same SSE sequence can still grow when a foreign writer appends to the journal. Unless it
@@ -2109,8 +2135,7 @@ function liveTailRendered(history, boundary) {
   const suffix = history.slice(first), answers = suffix.filter((ev) => ev.type === "assistant");
   const allowed = new Set(["user", "assistant", "tool", "thought", "turn_end", "finish", "shared", "compaction",
     "context_edit", "changes"]);
-  if (suffix.some((ev) => !allowed.has(ev.type) || (ev.type === "user" && ev.queued)
-    || (ev.type === "tool" && ev.name === "request_user_input")
+  if (suffix.some((ev) => !allowed.has(ev.type)
     || (ev.type === "turn_end" && !["replied", "done"].includes(ev.status)))) return false;
   const auxTypes = ["shared", "compaction", "context_edit", "finish", "changes"];
   const expected = Object.fromEntries(auxTypes.map((type) => [type, 0]));
@@ -2118,7 +2143,9 @@ function liveTailRendered(history, boundary) {
     if (ev.type === "finish" && !ev.summary.trim()) continue;
     if (auxTypes.includes(ev.type)) expected[ev.type]++;
   }
-  const says = [], tools = [], auxiliary = [];
+  const toolEvents = suffix.filter((ev) => ev.type === "tool");
+  const expectedReceipts = toolEvents.map(historyAskedReply).filter(Boolean);
+  let receipts = [], says = [], tools = [], auxiliary = [];
   for (let node = boundary; node; node = node.nextElementSibling) {
     says.push(...(node.matches(".say:not(.finish)") ? [node] : []), ...node.querySelectorAll(".say:not(.finish)"));
     // A command the person ran has a tool step too, but it is not a model history event.
@@ -2126,6 +2153,9 @@ function liveTailRendered(history, boundary) {
     tools.push(...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector));
     const aux = "[data-history-type]";
     auxiliary.push(...(node.matches(aux) ? [node] : []), ...node.querySelectorAll(aux));
+    // The step that asked a question is replaced by the person's receipt when it is answered or skipped.
+    const answered = ".you.reply[data-asked]";
+    receipts.push(...(node.matches(answered) ? [node] : []), ...node.querySelectorAll(answered));
   }
   const have = Object.fromEntries(auxTypes.map((type) => [type, 0]));
   for (const node of auxiliary) {
@@ -2134,7 +2164,9 @@ function liveTailRendered(history, boundary) {
   }
   return auxTypes.every((type) => have[type] === expected[type]) && says.length === answers.length
     && says.every((node, i) => node.dataset.raw === answers[i].text)
-    && tools.length === suffix.filter((ev) => ev.type === "tool").length;
+    && tools.length === toolEvents.length - expectedReceipts.length
+    && receipts.length === expectedReceipts.length
+    && receipts.every((node, i) => askedReceiptRendered(node, expectedReceipts[i]));
 }
 
 function evictLiveTurns(history, older, previews) {
@@ -2191,7 +2223,7 @@ function maybeRefreshLive() {
           ahead = true;
         } else if (data.seq === view.appliedSeq) {
           const firstTurn = data.history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n));
-          const firstRow = firstTurn && [...log.querySelectorAll(":scope > .you:not(.queued)")]
+          const firstRow = firstTurn && [...log.querySelectorAll(":scope > .you:not(.queued):not([data-asked])")]
             .find((node) => node.dataset.n === String(firstTurn.n));
           // A snapshot already replayed to the DOM (including pages loaded for earlier browsing) is its own proof.
           const carried = !view.historyStale && Array.isArray(view.replayed)
@@ -2738,7 +2770,8 @@ function appendHistory(history, busy) {
   // that belongs to the other writer rather than to the live turn already on screen.
   if (view.historyStale) {
     if (view.tool || view.paced.size || view.text) return false;
-    const shown = new Set([...log.querySelectorAll(":scope > .you:not(.queued)")].map((node) => node.dataset.n));
+    const shown = new Set([...log.querySelectorAll(":scope > .you:not(.queued):not([data-asked])")]
+      .map((node) => node.dataset.n));
     const start = history.findIndex((ev, i) => i >= previous.length && ev.type === "user" && !ev.queued
       && Number.isSafeInteger(ev.n) && !shown.has(String(ev.n)));
     if (start < 0) return false;

@@ -355,3 +355,213 @@ def test_turns_with_file_changes_still_fold_the_live_window(tmp_path, isolated_h
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+def test_refresh_does_not_borrow_an_identical_steer_for_an_unseen_turn(tmp_path, isolated_home, page):
+    """Two delivered steers can have identical text. A row from turn 0 must not vouch for turn 1's copies."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        p.eval(r"""(() => {
+          window.__h1 = [{type:'user', text:'First main', queued:false, images:0, at:1700002000, pictures:[], n:0},
+            {type:'user', text:'Same steer', queued:true, images:0, at:1700002001, pictures:[]},
+            {type:'assistant', text:'First reply', at:1700002002, turn:0},
+            {type:'turn_end', status:'replied', summary:'', at:1700002003, turn:0}];
+          window.__h2 = [...__h1,
+            {type:'user', text:'Second main', queued:false, images:0, at:1700002010, pictures:[], n:1},
+            {type:'user', text:'Same steer', queued:true, images:0, at:1700002011, pictures:[]},
+            {type:'user', text:'Same steer', queued:true, images:0, at:1700002012, pictures:[]},
+            {type:'assistant', text:'Second reply', at:1700002013, turn:1},
+            {type:'turn_end', status:'replied', summary:'', at:1700002014, turn:1}];
+          window.__snap = __h1;
+          window.__s = (view.appliedSeq || 0) + 10;
+          window.__fetchSeq = __s;
+          window.__fetchCalls = 0;
+          window.__origFetch = window.fetch;
+          window.fetch = function(url) {
+            if (String(url).includes('history=recent&turns=8')) {
+              __fetchCalls++;
+              return Promise.resolve(new Response(JSON.stringify({history: __snap, seq: __fetchSeq,
+                state: {...view.state, busy:false, elsewhere:true}, older:null, previews:[]}),
+                {status:200, headers:{'Content-Type':'application/json'}}));
+            }
+            return __origFetch.apply(this, arguments);
+          };
+          view.appliedSeq = __s;
+          drawHistory(__h1, false);
+          view.historyStale = true;
+          view.liveDirty = true;
+          setState({...view.state, busy:false, elsewhere:true});
+          maybeRefreshLive();
+        })()""")
+        p.wait_for('__fetchCalls===1 && liveRefresh===null && !view.liveDirty', timeout=10)
+        assert p.eval('view.replayed.length === 4 && log.querySelectorAll(":scope > .you.queued").length === 1')
+        p.eval("window.__snap=__h2; show({type:'external', seq:__s, history:__h1, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('__fetchCalls===2 && liveRefresh===null', timeout=10)
+        diag = p.eval('({rep:view.replayed.length, dirty:view.liveDirty, stale:view.historyStale,'
+                      ' calls:__fetchCalls, queued:log.querySelectorAll(":scope > .you.queued").length,'
+                      ' second:log.innerText.includes("Second reply"),'
+                      ' main:log.querySelectorAll(":scope > .you:not(.queued)").length, refresh:Boolean(liveRefresh)})')
+        assert diag == {'rep':4, 'dirty':True, 'stale':False, 'calls':2, 'queued':1,
+                        'second':False, 'main':1, 'refresh':False}, diag
+        p.eval("window.__fetchSeq=__s+1; show({type:'external', seq:__s+1, history:__h2, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('view.appliedSeq===__s+1 && !liveRefresh && !view.liveDirty', timeout=10)
+        assert p.eval('[...log.querySelectorAll(":scope > .you.queued")].map(n=>n.dataset.raw)'
+                      ' .filter(x=>x==="Same steer").length===3')
+        assert p.eval('log.innerText.split("Second reply").length-1') == 1
+        assert p.eval('view.replayed.length===9 && __fetchCalls>=2')
+        assert not p.exceptions
+    finally:
+        p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()
+
+def test_refresh_does_not_mark_an_unseen_answered_card_as_rendered(tmp_path, isolated_home, page):
+    """A completed question replaces its step with a receipt; that receipt must match the saved answers."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        p.eval(r"""(() => {
+          const oldQ = [{title:'First format?', options:['CSV-OLD', 'JSON']}];
+          const newQ = [{title:'Unseen format?', options:['CSV-NEW', 'JSON']}];
+          window.__h1 = [{type:'user', text:'First main', queued:false, images:0, at:1700002100, pictures:[], n:0},
+            {type:'tool', name:'request_user_input', args:{wait:true, questions:oldQ}, done:true, ok:true,
+              status:'Answered', answers:[{question:'First format?', answer:'CSV-OLD'}], output:'ok',
+              asked_at:1700002101, at:1700002102},
+            {type:'tool', name:'request_user_input', args:{wait:true, questions:newQ}, done:false, ok:false,
+              status:'stopped', at:1700002103}];
+          window.__h2 = [__h1[0], __h1[1],
+            {type:'tool', name:'request_user_input', args:{wait:true, questions:newQ}, done:true, ok:true,
+              status:'Answered', answers:[{question:'Unseen format?', answer:'CSV-NEW'}], output:'ok',
+              asked_at:1700002103, at:1700002104}];
+          window.__snap = __h1;
+          window.__s = (view.appliedSeq || 0) + 10;
+          window.__fetchSeq = __s;
+          window.__fetchCalls = 0;
+          window.__origFetch = window.fetch;
+          window.fetch = function(url) {
+            if (String(url).includes('history=recent&turns=8')) {
+              __fetchCalls++;
+              return Promise.resolve(new Response(JSON.stringify({history: __snap, seq: __fetchSeq,
+                state:{...view.state, busy:false, elsewhere:true}, older:null, previews:[]}),
+                {status:200, headers:{'Content-Type':'application/json'}}));
+            }
+            return __origFetch.apply(this, arguments);
+          };
+          view.appliedSeq = __s;
+          drawHistory(__h1, false);
+          view.historyStale = true;
+          view.liveDirty = true;
+          setState({...view.state, busy:false, elsewhere:true});
+          maybeRefreshLive();
+        })()""")
+        p.wait_for('__fetchCalls===1 && liveRefresh===null && !view.liveDirty', timeout=10)
+        assert p.eval('[view.replayed.length, log.querySelectorAll(".you.reply[data-asked]").length,'
+                      ' log.querySelectorAll(".step[data-kind=tool]:not(.shell)").length]') == [3, 1, 1]
+        p.eval("window.__snap=__h2; show({type:'external', seq:__s, history:__h1, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('__fetchCalls===2 && liveRefresh===null', timeout=10)
+        assert p.eval('[view.replayed.length, view.liveDirty, '
+                      'log.querySelectorAll(".you.reply[data-asked]").length, '
+                      'log.querySelectorAll(".step[data-kind=tool]:not(.shell)").length, '
+                      'log.innerText.includes("CSV-NEW")]') == [3, True, 1, 1, False]
+        p.eval("window.__fetchSeq=__s+1; show({type:'external', seq:__s+1, history:__h2, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('view.appliedSeq===__s+1 && !liveRefresh && !view.liveDirty', timeout=10)
+        got = p.eval('({receipts:log.querySelectorAll(".you.reply[data-asked]").length,'
+                     ' steps:log.querySelectorAll(".step[data-kind=tool]:not(.shell)").length,'
+                     ' answers:[...log.querySelectorAll(".asked-answer")].map(n=>n.textContent),'
+                     ' old:log.innerText.split("CSV-OLD").length-1, fresh:log.innerText.split("CSV-NEW").length-1})')
+        assert got == {'receipts':2, 'steps':0, 'answers':['CSV-OLD','CSV-NEW'], 'old':1, 'fresh':1}, got
+        diag = p.eval('({rep:view.replayed.length,dirty:view.liveDirty,stale:view.historyStale,'
+                      ' main:log.querySelectorAll(":scope > .you:not([data-asked]):not(.queued)").length})')
+        assert diag == {'rep':3, 'dirty':False, 'stale':False, 'main':1}, diag
+        assert p.eval('__fetchCalls') >= 2
+        assert not p.exceptions
+    finally:
+        p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_refresh_accepts_a_skipped_wait_by_id_receipt_only_after_it_renders(tmp_path, isolated_home, page):
+    """Waiting by ID carries no questions; a skipped receipt still shows the titles kept from the first call."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        p.eval(r"""(() => {
+          const ask = '0123456789ab';
+          const first = {type:'tool', name:'request_user_input',
+            args:{wait:false, questions:[{title:'Q-one?'},{title:'Q-two?'}]},
+            done:true, ok:true, status:'Asked', output:'Sent to the conversation', answers:[],
+            request:ask, asked_at:1700002201, at:1700002201};
+          const end = {type:'turn_end', status:'replied', summary:'', at:1700002204, turn:0};
+          window.__h1 = [{type:'user', text:'Start', queued:false, images:0, at:1700002200, pictures:[], n:0},
+            first, end];
+          window.__h2 = [__h1[0], first, {type:'tool', name:'request_user_input',
+            args:{request_id:ask, wait:true}, done:true, ok:true, status:'Skipped', output:'Skipped',
+            answers:[], asked_at:1700002202, at:1700002203}, end];
+          window.__snap = __h1;
+          window.__s = (view.appliedSeq || 0) + 10;
+          window.__fetchSeq = __s;
+          window.__fetchCalls = 0;
+          window.__origFetch = window.fetch;
+          window.fetch = function(url) {
+            if (String(url).includes('history=recent&turns=8')) {
+              __fetchCalls++;
+              return Promise.resolve(new Response(JSON.stringify({history: __snap, seq: __fetchSeq,
+                state:{...view.state, busy:false, elsewhere:true}, older:null, previews:[]}),
+                {status:200, headers:{'Content-Type':'application/json'}}));
+            }
+            return __origFetch.apply(this, arguments);
+          };
+          view.appliedSeq = __s;
+          drawHistory(__h1, false);
+          view.historyStale = true;
+          view.liveDirty = true;
+          setState({...view.state, busy:false, elsewhere:true});
+          maybeRefreshLive();
+        })()""")
+        p.wait_for('__fetchCalls===1 && liveRefresh===null && !view.liveDirty', timeout=10)
+        assert p.eval('[view.replayed.length, log.querySelectorAll(".step[data-kind=tool]").length,'
+                      ' log.querySelectorAll(".you.reply[data-asked]").length]') == [3, 1, 0]
+        p.eval("window.__snap=__h2; show({type:'external', seq:__s, history:__h1, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('__fetchCalls===2 && liveRefresh===null', timeout=10)
+        assert p.eval('[view.replayed.length, view.liveDirty, log.querySelectorAll(".step[data-kind=tool]").length,'
+                      ' log.querySelectorAll(".you.reply[data-asked]").length, '
+                      'log.innerText.includes("Skipped")]') == [3, True, 1, 0, False]
+        p.eval("window.__fetchSeq=__s+1; show({type:'external', seq:__s+1, history:__h2, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('view.appliedSeq===__s+1 && !liveRefresh && !view.liveDirty', timeout=10)
+        got = p.eval('({receipts:log.querySelectorAll(".you.reply[data-asked]").length,'
+                     ' steps:log.querySelectorAll(".step[data-kind=tool]").length,'
+                     ' pairs:[...log.querySelectorAll(".you.reply[data-asked] .asked-question")]'
+                     '.map(n=>n.textContent), skipped:Boolean(log.querySelector(".asked-skipped")),'
+                     ' answers:log.querySelectorAll(".asked-answer").length,'
+                     ' retitle:log.innerText.split("Q-one?").length-1})')
+        assert got == {'receipts':1, 'steps':1, 'pairs':['Q-one?', 'Q-two?'], 'skipped':True,
+                       'answers':0, 'retitle':1}, got
+        assert p.eval('view.replayed.length===4 && !view.historyStale')
+        assert p.eval('__fetchCalls') >= 2
+        assert not p.exceptions
+    finally:
+        p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()

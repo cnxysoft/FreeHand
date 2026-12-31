@@ -489,3 +489,17 @@ def test_old_search_finishing_after_navigation_keeps_the_new_match_count(page):
         page.eval("fetch = originalFetch; release(); pending")
     assert page.eval("$('findcount').textContent") == "1 of 1"
     assert page.eval("finder.ranges.map(r => r.toString())") == ["Question 0"]
+
+def test_refresh_removes_old_marks_before_rebuilding_them(page):
+    draw(page, history(4))
+    page.wait_for("document.querySelectorAll('.timeline-mark').length === 4")
+    # A live-window eviction empties the turn index until the next frame rebuilds it. No old marker may stay
+    # clickable in that window: its click would find no turn and silently do nothing.
+    state = page.eval("(() => { const old = document.querySelector('.timeline-mark[data-start=\"0\"]');"
+                      " window.__oldTimelineMark = old; timelineNav.refresh();"
+                      " return [old.isConnected, document.querySelectorAll('.timeline-mark').length]; })()")
+    assert state == [False, 0]
+    page.wait_for("document.querySelectorAll('.timeline-mark').length === 4"
+                  " && document.querySelector('.timeline-mark[data-start=\"0\"]') !== window.__oldTimelineMark")
+    page.eval("document.querySelector('.timeline-mark[data-start=\"1\"]').click()")
+    page.wait_for("document.activeElement?.dataset.n === '1'")

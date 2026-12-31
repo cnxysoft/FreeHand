@@ -207,6 +207,9 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     // by index would keep every detached turn here. Drop the index and its preview before rebuilding it.
     cancelJump();
     hide();
+    // The old marks outlive the next animation frame. Clear them now so a click cannot hit a turn index
+    // during the rebuild, when turns is empty and jump() would silently return.
+    marks.replaceChildren();
     dirty = true;
     turns = [];
     firstLoaded = 0;
