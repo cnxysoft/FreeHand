@@ -2098,9 +2098,36 @@ function liveWholePage(history) {
   return actual.length === expected.length && actual.every((node, i) => sameUser(node, expected[i]));
 }
 
+// A snapshot at the same SSE sequence can still grow when a foreign writer appends to the journal. Unless it
+// equals the snapshot already represented by the page, prove that every rendered item in the returned suffix exists.
+// This deliberately accepts only plain completed turns; unusual endings keep their live nodes and wait for an append.
+function liveTailRendered(history, boundary) {
+  const first = history.indexOf(history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n)));
+  if (first < 0 || !boundary) return false;
+  const suffix = history.slice(first), answers = suffix.filter((ev) => ev.type === "assistant");
+  const allowed = new Set(["user", "assistant", "tool", "thought", "turn_end", "finish", "shared", "compaction",
+    "changes", "context_edit"]);
+  if (suffix.some((ev) => !allowed.has(ev.type) || (ev.type === "user" && ev.queued)
+    || (ev.type === "tool" && ev.name === "request_user_input")
+    || (ev.type === "turn_end" && !["replied", "done"].includes(ev.status)))) return false;
+  const says = [], tools = [], auxiliary = [];
+  for (let node = boundary; node; node = node.nextElementSibling) {
+    says.push(...(node.matches(".say:not(.finish)") ? [node] : []), ...node.querySelectorAll(".say:not(.finish)"));
+    // A command the person ran has a tool step too, but it is not a model history event.
+    const selector = ".step[data-kind='tool']:not(.shell)";
+    tools.push(...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector));
+    const aux = ".note, .ctx, .receipt, .say.finish";
+    auxiliary.push(...(node.matches(aux) ? [node] : []), ...node.querySelectorAll(aux));
+  }
+  const auxCount = suffix.filter((ev) => ["shared", "compaction", "changes", "context_edit"].includes(ev.type)
+    || (ev.type === "finish" && ev.summary.trim())).length;
+  return says.length === answers.length && says.every((node, i) => node.dataset.raw === answers[i].text)
+    && tools.length === suffix.filter((ev) => ev.type === "tool").length && auxiliary.length === auxCount;
+}
+
 function evictLiveTurns(history, older, previews) {
   const boundary = liveBoundary(history);
-  if (!boundary) return false;
+  if (!boundary || !liveTailRendered(history, boundary)) return false;
   for (let node = log.firstChild; node && node !== boundary;) {
     const next = node.nextSibling;
     node.remove();
@@ -2151,16 +2178,26 @@ function maybeRefreshLive() {
           // Applying that snapshot would mark unseen messages as rendered and swallow their live echo.
           ahead = true;
         } else if (data.seq === view.appliedSeq) {
-          if (!data.older && liveWholePage(data.history)) {
+          const firstTurn = data.history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n));
+          const firstRow = firstTurn && [...log.querySelectorAll(":scope > .you:not(.queued)")]
+            .find((node) => node.dataset.n === String(firstTurn.n));
+          // A snapshot already replayed to the DOM (including pages loaded for earlier browsing) is its own proof.
+          const carried = !view.historyStale && Array.isArray(view.replayed)
+            && view.replayed.length >= data.history.length
+            && JSON.stringify(view.replayed.slice(-data.history.length)) === JSON.stringify(data.history);
+          const tailRendered = carried || (Boolean(firstRow) && liveTailRendered(data.history, firstRow));
+          if (!data.older && liveWholePage(data.history) && tailRendered) {
             // All server turns are on screen (the stream is caught up to data.seq); this is an exact baseline.
             view.replayed = data.history;
             view.liveCount = 0;
             view.liveDirty = false;
             view.historyStale = false;
             setState(data.state);
-          } else if (data.older && evictLiveTurns(data.history, data.older, data.previews || [])) {
+          } else if (data.older && tailRendered && evictLiveTurns(data.history, data.older, data.previews || [])) {
             setState(data.state);
           } else failed = true;                         // Do not replace live nodes, selection or disclosures.
+        } else {
+          failed = true;                                // A lower sequence cannot safely replace this page.
         }
       }
     } catch {

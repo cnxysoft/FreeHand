@@ -163,3 +163,97 @@ def test_real_search_and_tool_output_survive_repeated_external_turns(tmp_path, i
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+def test_refresh_does_not_mark_an_unseen_assistant_tail_as_rendered(tmp_path, isolated_home, page):
+    """A snapshot can grow without changing seq when a foreign writer adds to the journal."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        p.eval(r"""(() => {
+          window.__h1 = [{type:'user', text:'u0', queued:false, images:0, at:1700000000, pictures:[], n:0},
+            {type:'assistant', text:'A0', at:1700000001, turn:0},
+            {type:'turn_end', status:'replied', summary:'', at:1700000002, turn:0}];
+          window.__h2 = [...__h1, {type:'assistant', text:'MISSING-A1', at:1700000003, turn:0},
+            {type:'turn_end', status:'replied', summary:'', at:1700000004, turn:0}];
+          window.__s = (view.appliedSeq || 0) + 10;
+          window.__fetchSeq = __s;
+          window.__fetchCalls = [];
+          window.__origFetch = window.fetch;
+          window.fetch = function(url) {
+            if (String(url).includes('history=recent&turns=8')) {
+              __fetchCalls.push(String(url));
+              return Promise.resolve(new Response(JSON.stringify({history: __h2, seq: __fetchSeq,
+                state: {...view.state, busy:false, elsewhere:true}, older:null, previews:[]}),
+                {status:200, headers:{'Content-Type':'application/json'}}));
+            }
+            return __origFetch.apply(this, arguments);
+          };
+          view.appliedSeq = __s;
+          drawHistory(__h1, false);
+          setState({...view.state, busy:false, elsewhere:true});
+        })()""")
+        p.eval("show({type:'external', seq:__s, history:__h1, state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('__fetchCalls.length===1 && liveRefresh===null', timeout=10)
+        assert p.eval('[view.replayed.length, view.liveDirty, log.innerText.includes("MISSING-A1")]') == [3, True, False]
+        # The next real snapshot includes the tail as an append: draw it once, then accept the same snapshot as the baseline.
+        p.eval("window.__fetchSeq=__s+1; show({type:'external', seq:__s+1, history:__h2, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('view.appliedSeq===__s+1 && !liveRefresh && !view.liveDirty', timeout=10)
+        assert p.eval('log.innerText.split("MISSING-A1").length-1') == 1
+        assert p.eval('view.replayed.length===5 && __fetchCalls.length===2')
+        assert not p.exceptions
+    finally:
+        p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()
+
+def test_refresh_does_not_mark_an_unseen_note_as_rendered(tmp_path, isolated_home, page):
+    """The proof must cover non-assistant rows too, not just compare visible replies."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        p.eval(r"""(() => {
+          window.__h1 = [{type:'user', text:'u0', queued:false, images:0, at:1700000000, pictures:[], n:0},
+            {type:'assistant', text:'A0', at:1700000001, turn:0},
+            {type:'turn_end', status:'replied', summary:'', at:1700000002, turn:0}];
+          window.__h2 = [...__h1, {type:'shared', text:'Shared with the model: unseen note'}];
+          window.__s = (view.appliedSeq || 0) + 10;
+          window.__fetchSeq = __s;
+          window.__fetchCalls = [];
+          window.__origFetch = window.fetch;
+          window.fetch = function(url) {
+            if (String(url).includes('history=recent&turns=8')) {
+              __fetchCalls.push(String(url));
+              return Promise.resolve(new Response(JSON.stringify({history: __h2, seq: __fetchSeq,
+                state: {...view.state, busy:false, elsewhere:true}, older:null, previews:[]}),
+                {status:200, headers:{'Content-Type':'application/json'}}));
+            }
+            return __origFetch.apply(this, arguments);
+          };
+          view.appliedSeq = __s;
+          drawHistory(__h1, false);
+          setState({...view.state, busy:false, elsewhere:true});
+        })()""")
+        p.eval("show({type:'external', seq:__s, history:__h1, state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('__fetchCalls.length===1 && liveRefresh===null', timeout=10)
+        assert p.eval('[view.replayed.length, view.liveDirty, log.innerText.includes("unseen note")]') == [3, True, False]
+        p.eval("window.__fetchSeq=__s+1; show({type:'external', seq:__s+1, history:__h2, "
+               "state:{...view.state, busy:false, elsewhere:true}, done:false})")
+        p.wait_for('view.appliedSeq===__s+1 && !liveRefresh && !view.liveDirty', timeout=10)
+        assert p.eval('document.querySelectorAll("#log .note").length') == 1
+        assert p.eval('view.replayed.length===4 && __fetchCalls.length===2')
+        assert not p.exceptions
+    finally:
+        p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()

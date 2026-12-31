@@ -54,6 +54,8 @@ class CDPPage:
         args = [chrome, "--headless=new", "--remote-debugging-port=0", "--remote-allow-origins=*",
                 f"--user-data-dir={self.user_dir}", "--no-first-run", "--no-default-browser-check",
                 "--disable-gpu", "--disable-extensions", "--window-size=1280,860",
+                # Most browser tests assert English chrome; the UI follows the host language by default.
+                "--lang=en-US",
                 # Linux headless runners have no pointer device and default to (hover: none); emulate desktop pointer
                 # unless a test explicitly enables touch emulation.
                 "--blink-settings=primaryHoverType=2,availableHoverTypes=2,"
@@ -688,7 +690,7 @@ def test_web_e2e_live_turns_stay_in_a_bounded_history_window(tmp_path, isolated_
                 f.write(json.dumps({"ts": ts, "kind": "user", "text": f"synthetic question {i}"}) + "\n")
                 f.write(json.dumps({"ts": ts + 1, "kind": "assistant",
                                     "text": f"# reply {i}\n\nbody with **bold** and code\n"}) + "\n")
-                f.write(json.dumps({"ts": ts + 2, "kind": "turn_end"}) + "\n")
+                f.write(json.dumps({"ts": ts + 2, "kind": "turn_end", "status": "replied", "summary": ""}) + "\n")
             c.mine()                                   # this controller made the write; it is not another process
 
         def live_turn(i):
@@ -791,7 +793,8 @@ def test_web_e2e_another_writer_also_folds_the_live_window(tmp_path, isolated_ho
                                     "text": f"outside question {i}"}) + "\n")
                 f.write(json.dumps({"ts": 1700000001.0 + i * 3, "kind": "assistant",
                                     "text": f"outside reply {i} with **bold** and `code`\n"}) + "\n")
-                f.write(json.dumps({"ts": 1700000002.0 + i * 3, "kind": "turn_end"}) + "\n")
+                f.write(json.dumps({"ts": 1700000002.0 + i * 3, "kind": "turn_end", "status": "replied",
+                                    "summary": ""}) + "\n")
             shown = min(i + 1, history_page)
             older_available = str(i + 1 > history_page).lower()
             chrome_page.wait_for(f"document.getElementById('log').textContent.includes('outside reply {i}')"
