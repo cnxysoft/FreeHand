@@ -4,7 +4,7 @@ import threading
 
 import pytest
 import test_web_e2e as e2e
-from freehand import server, session
+from freehand import control, server, session
 
 
 @pytest.fixture()
@@ -308,5 +308,50 @@ def test_live_only_note_does_not_vouch_for_an_unseen_shared_note(tmp_path, isola
         assert not p.exceptions
     finally:
         p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_turns_with_file_changes_still_fold_the_live_window(tmp_path, isolated_home, page):
+    """File-change notes are normal history; proving them must not disable trimming for editing turns."""
+    history_page = control.HistoryIndex.LIVE_TURNS
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        journal = c.dir / 'log' / 'journal.jsonl'
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        for i in range(history_page + 1):
+            files = [{'path': f'edited_{i}.py', 'added': 2, 'removed': 1}]
+            text = f'Edited reply {i} with **bold**'
+            with journal.open('a', encoding='utf-8') as f:
+                for j, row in enumerate([dict(kind='user', text=f'Edit request {i}'),
+                                         dict(kind='assistant', text=text),
+                                         dict(kind='changes', files=files),
+                                         dict(kind='turn_end', status='replied', summary='')]):
+                    f.write(json.dumps(dict(ts=1700001000.0 + 4 * i + j, **row)) + '\n')
+            c.mine()
+            for event in [dict(type='user', text=f'Edit request {i}', n=i), dict(type='model_call', turn=i),
+                          dict(type='assistant', text=text), dict(type='changes', files=files),
+                          dict(type='turn_end', status='replied', summary='', turn=i),
+                          dict(type='idle', state=c.state())]:
+                c.emit(event)
+            shown = min(i + 1, history_page)
+            older = str(i >= history_page).lower()
+            p.wait_for(f'log.innerText.includes("Edited reply {i} with") && !view.liveDirty'
+                       f' && !liveRefresh && log.querySelectorAll(":scope > .you").length==={shown}'
+                       f' && Boolean(log.querySelector(".earlier"))==={older}', timeout=10)
+        assert p.eval('log.querySelectorAll("[data-history-type=changes]").length') == history_page
+        assert p.eval('view.historyStale === false && view.liveCount === 0')
+        assert p.eval('view.replayed.length') == history_page * 4
+        assert p.eval('!view.sent.includes("Edit request 0") && view.sent.includes("Edit request 8")')
+        assert p.eval('Boolean(log.querySelector(".earlier"))')
+        assert not p.exceptions
+        assert not p.console_errors
+    finally:
         httpd.shutdown()
         httpd.server_close()

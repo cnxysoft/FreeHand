@@ -2070,6 +2070,7 @@ function show(ev) {
 // whole page here made Chromium retain native memory and slow down even after every old node was collected.
 const LIVE_TURNS = 8;
 let liveRefresh = null;
+const tagged = (node, type) => { node.dataset.historyType = type; return node; };
 const liveMessageKey = (ev) => !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
   : Number.isSafeInteger(ev.seq) ? `event:${ev.seq}` : null;
 // Loading earlier turns grows the transcript on purpose; only a new live event asks for the live window to fold.
@@ -2100,27 +2101,38 @@ function liveWholePage(history) {
 
 // A snapshot at the same SSE sequence can still grow when a foreign writer appends to the journal. Unless it
 // equals the snapshot already represented by the page, prove that every rendered item in the returned suffix exists.
-// This DOM-only proof deliberately accepts only replies and tools without notes or receipts. Notes can also
-// come from live-only warnings, and matching them by count could mistake one for an unseen history event.
+// It counts only auxiliary nodes tagged by the renderer for journal events. Live-only warnings share their classes,
+// so counting every note could mistake a warning for an unseen history event.
 function liveTailRendered(history, boundary) {
   const first = history.indexOf(history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n)));
   if (first < 0 || !boundary) return false;
   const suffix = history.slice(first), answers = suffix.filter((ev) => ev.type === "assistant");
-  const allowed = new Set(["user", "assistant", "tool", "thought", "turn_end", "finish"]);
+  const allowed = new Set(["user", "assistant", "tool", "thought", "turn_end", "finish", "shared", "compaction",
+    "context_edit", "changes"]);
   if (suffix.some((ev) => !allowed.has(ev.type) || (ev.type === "user" && ev.queued)
-    || (ev.type === "finish" && ev.summary.trim())
     || (ev.type === "tool" && ev.name === "request_user_input")
     || (ev.type === "turn_end" && !["replied", "done"].includes(ev.status)))) return false;
+  const auxTypes = ["shared", "compaction", "context_edit", "finish", "changes"];
+  const expected = Object.fromEntries(auxTypes.map((type) => [type, 0]));
+  for (const ev of suffix) {
+    if (ev.type === "finish" && !ev.summary.trim()) continue;
+    if (auxTypes.includes(ev.type)) expected[ev.type]++;
+  }
   const says = [], tools = [], auxiliary = [];
   for (let node = boundary; node; node = node.nextElementSibling) {
     says.push(...(node.matches(".say:not(.finish)") ? [node] : []), ...node.querySelectorAll(".say:not(.finish)"));
     // A command the person ran has a tool step too, but it is not a model history event.
     const selector = ".step[data-kind='tool']:not(.shell)";
     tools.push(...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector));
-    const aux = ".note, .ctx, .receipt, .say.finish";
+    const aux = "[data-history-type]";
     auxiliary.push(...(node.matches(aux) ? [node] : []), ...node.querySelectorAll(aux));
   }
-  return auxiliary.length === 0 && says.length === answers.length
+  const have = Object.fromEntries(auxTypes.map((type) => [type, 0]));
+  for (const node of auxiliary) {
+    if (!auxTypes.includes(node.dataset.historyType)) return false;
+    have[node.dataset.historyType]++;
+  }
+  return auxTypes.every((type) => have[type] === expected[type]) && says.length === answers.length
     && says.every((node, i) => node.dataset.raw === answers[i].text)
     && tools.length === suffix.filter((ev) => ev.type === "tool").length;
 }
@@ -2291,7 +2303,7 @@ function showEvent(ev) {
     case "shared":
       closeBlocks();
       endGroup();
-      add(el("div", "note", "Shared with the model: " + (ev.text.split("\n")[1] || ev.text.split("\n")[0])));
+      add(tagged(el("div", "note", "Shared with the model: " + (ev.text.split("\n")[1] || ev.text.split("\n")[0])), "shared"));
       break;
     case "title":                                     // named after its first exchange
       if (document.activeElement !== $("title")) setState({ ...view.state, title: ev.title });
@@ -2413,17 +2425,18 @@ function showEvent(ev) {
     case "compaction":
       closeBlocks();
       endGroup();
-      add(el("div", "note", ev.note));
+      add(tagged(el("div", "note", ev.note), "compaction"));
       if (ev.state) setState(ev.state);
       break;
     case "context_edit": {
       closeBlocks();
       endGroup();
       if (ev.viewed) {
-        add(el("div", "note viewed", `The model looked at ${ev.note}`));
+        add(tagged(el("div", "note viewed", `The model looked at ${ev.note}`), "context_edit"));
       } else {
         const line = ev.you ? contextLine("You edited the context", ev.note)
           : contextLine("The model edited its context", ev.note, "own");
+        line.dataset.historyType = "context_edit";
         if (view.editing) {                           // in its place, and in its place in the order of things
           line.dataset.seq = view.editing.dataset.seq;
           view.editing.replaceWith(line);
@@ -2437,12 +2450,12 @@ function showEvent(ev) {
     case "finish":
       closeBlocks();
       endGroup();
-      if (ev.summary.trim()) add(sayNode(ev.summary, "say finish"));
+      if (ev.summary.trim()) add(tagged(sayNode(ev.summary, "say finish"), "finish"));
       break;
     case "changes":
       closeBlocks();
       endGroup();
-      add(el("div", "note")).append(filesChip(ev));
+      add(tagged(el("div", "note"), "changes")).append(filesChip(ev));
       if (!view.replaying) refreshChangedSoon();      // idle normally follows and refreshes immediately
       break;
     case "external": {                                // another Freehand process works on this session
