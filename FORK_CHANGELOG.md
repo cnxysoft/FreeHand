@@ -7,8 +7,10 @@
   指向的发布提交 `3650ace04a9d71e786bea5e60e77171f7be65fb5`。
 - **纯净主线**：`main` 精确指向 `3650ace04a9d71e786bea5e60e77171f7be65fb5`，只在决定采用下一版 Release 时推进。
 - **默认维护分支**：`fork`。首个完整验收的源码基线为 `f730117acd35c81213d08266c77de937ddca5f1b`，
-  位于 `v0.2.2` 之后 8 个下游提交处（含合并 `625b0d2`）；其上仅追加 Fork 文档与独立 CI 工作流。
-- **发布状态**：Unreleased。尚无下游二进制、安装器或 Git 标签；官方 Releases 和上游安装命令不含这里的功能。
+  位于 `v0.2.2` 之后 8 个下游提交处（含合并 `625b0d2`）；其上追加 Fork 文档、独立 CI、Windows 安装器验收构件与
+  桌面构建依赖审计更新。
+- **发布状态**：尚无下游 Git 标签或 GitHub Release；官方 Releases 和上游安装命令不含这里的功能。
+  `Fork CI` 的手动安装器验收构件只存于 Actions Artifacts，保留 7 天、未签名，不能当作正式发行包或更新通道。
 - **自动复制的旧主线**：GitHub 建 Fork 时自动把当时的上游开发主线 `07b98cca` 放在 `main`。该提交已原样保留到
   非默认分支 `archive/upstream-main-at-fork-20261231`，仅作审计；它不是 `main` 或 `fork` 的祖先或同步来源。
   两支均不包含 `v0.2.2` 之后的上游提交。
@@ -73,9 +75,15 @@
 - `625b0d2` 合并的是 `v0.2.2` 标签指向的 `3650ace`（不是标签对象，也不是之后的 `upstream/main`）。上游自带的
   多语言、回退、快照、运行时和界面功能归微软上游，发布说明见其 `CHANGELOG.md` 与 `docs/releases/0.2.2.md`，不计入本地功能；
   冲突解决保留了上游的 `view.phase` 与本地的实时窗口状态/测试，两者并存。
-- 新增独立 `.github/workflows/fork-ci.yml`，不改上游 `ci.yml`/`ci.py`，不在 `main` 上增加下游文件，也不推标签或创建
-  Release。下游工作流只在个人 Fork 的 `fork` 分支运行：复用同一提交的上游 CI，并另跑 Windows 真浏览器专项；可选的开发目录
-  构建仅手动触发，产出不是发行包、不会安装到日常客户端。
+- `4c9b017` 新增独立 `.github/workflows/fork-ci.yml`，不改上游 `ci.yml`/`ci.py`，不在 `main` 上增加下游文件，也不推标签或
+  创建 Release。下游工作流只在个人 Fork 的 `fork` 分支运行：复用同一提交的上游 CI，并另跑 Windows 真浏览器专项。
+- `87a8e35` 接入随交付提供的 `FH-fork-ci-installer.zip` 安装器验收扩展（工作流与 `FH-fork-installer.patch` 结果逐字
+  一致）：手动触发 `build_installer` 时用 `freehandDevelopment=true`、关闭自动更新构建 x64 NSIS，并由仓库已有的
+  `windows_installer.ps1` 在全新 runner 上安装、启动渲染、保留设置重装、卸载，再核对 CLI 指向安装包。上传的 Actions
+  Artifact 仅含安装器、SHA256SUMS 与提交号，保留 7 天且未签名；沿用上游 app ID，不要当正式发行包。普通 push/PR 不上传
+  安装器；`build_windows` 开发目录构建仍可选，也不发布。
+- `6d1351b` 将桌面开发依赖 `js-yaml` 从 4.3.2 升到 4.3.3 并同步 lockfile：新披露的 GHSA-2xrw-5p2q-h55j（high）
+  令下游首轮 CI 的 `upstream / desktop-dependencies` npm audit 失败。此提交不改运行时代码或上游 `CHANGELOG.md`。
 
 ## 变更日志
 
@@ -97,8 +105,14 @@
   搜索感知与返回底部后继续回收，恢复32轮阅读/召回页；修复占位符 `:has` 选择器并补充 IME/附件等覆盖。
 - `03c0843` — **Keep live web history to a bounded window**：首个有界实时窗口实现，仅回收最早节点、保留 Earlier，
   并加入真实浏览器的窗口行为用例。后续提交修正了它仅覆盖本地事件路径、原生样式内存仍持续增长及多条正确性边界；早期版本不可当作最终实现。
-- **随后（本文件所在提交）**：新增中英文 Fork 说明与本独立更新日志；不改变运行时代码或上游 `CHANGELOG.md`。
-- **独立 CI 提交**：原样加入 `.github/workflows/fork-ci.yml`，不改上游工作流，不配置自动同步、定时真实供应商任务或发布。
+- `98ce0d1` — **Document the FreeHand fork and its release baseline**：新增中英文 Fork 说明与本独立更新日志；
+  不改变运行时代码或上游 `CHANGELOG.md`。
+- `4c9b017` — **Add an independent Fork CI for Windows live history**：加入独立 Fork CI、Windows 真浏览器专项与
+  JUnit 无跳过门槛；不改上游工作流，不配置自动同步、定时真实供应商任务或发布。
+- `87a8e35` — **Add an installer acceptance package to Fork CI**：增加手动 `build_installer` 的 NSIS 构建、全新 runner
+  安装/重装/卸载检查与 7 天 Actions Artifact；仅验收用，不是 Release。
+- `6d1351b` — **Update js-yaml for the desktop npm audit gate**：将直接开发依赖及 lockfile 更新到 4.3.3，修复新披露
+  高阶公告导致的桌面依赖审计红；重新安装依赖后 `npm audit` 检查通过。
 
 ### 验收证据与边界
 
@@ -114,7 +128,8 @@
   已答卡片及 Earlier 全量恢复一致，忙碌退出受保护，空闲退出草稿可恢复。另有 40 轮打包冒烟和独立 300 轮源码压力复测；
   完整性能矩阵测的是较早候选 `625b0d2`，不能冒充 `f730117` 的数字，也不能把旧基线或早期版本的 300 轮结果移植过来。
 - 以上均为合成数据与隔离配置，未读取真实私有会话。短程正常模式验收不等同于数日长稳、真实供应商成本/质量或正式发行包验收；
-  本轮不发布二进制。真实日常使用仍需观察，尤其是超长多模态、工具输出密集及多窗口场景。
+  真实日常使用仍需观察，尤其是超长多模态、工具输出密集及多窗口场景。`Fork CI` 手动安装器验收另行在全新 runner 上安装、
+  重装、渲染并卸载；其 Actions Artifact 仅有 7 天有效期，实际哈希与运行记录以该次 Fork CI 页面为准，不是正式发行资产。
 
 ## 合并上游提示
 
