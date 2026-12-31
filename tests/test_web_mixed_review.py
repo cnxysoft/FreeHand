@@ -257,3 +257,56 @@ def test_refresh_does_not_mark_an_unseen_note_as_rendered(tmp_path, isolated_hom
         p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
         httpd.shutdown()
         httpd.server_close()
+
+def test_live_only_note_does_not_vouch_for_an_unseen_shared_note(tmp_path, isolated_home, page):
+    """A snapshot warning can look like a note, but it cannot prove that a new journal note was rendered."""
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    p = page
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        p.navigate(f'{server.address(httpd, hub)}#{c.dir.name}')
+        p.wait_for('Boolean(view.state) && view.stream?.readyState===1 && !log.querySelector(".you")')
+        p.eval(r"""(() => {
+          window.__h1 = [{type:'user', text:'u0', queued:false, images:0, at:1700000000, pictures:[], n:0},
+            {type:'assistant', text:'A0', at:1700000001, turn:0},
+            {type:'turn_end', status:'replied', summary:'', at:1700000002, turn:0}];
+          window.__h2 = [...__h1, {type:'shared', text:'Shared with the model: unseen note'}];
+          window.__s = (view.appliedSeq || 0) + 10;
+          window.__fetchSeq = __s;
+          window.__fetchCalls = 0;
+          window.__origFetch = window.fetch;
+          window.fetch = function(url) {
+            if (String(url).includes('history=recent&turns=8')) {
+              __fetchCalls++;
+              return Promise.resolve(new Response(JSON.stringify({history: __h2, seq: __fetchSeq,
+                state: {...view.state, busy:false, elsewhere:true}, older:null, previews:[]}),
+                {status:200, headers:{'Content-Type':'application/json'}}));
+            }
+            return __origFetch.apply(this, arguments);
+          };
+          view.appliedSeq = __s;
+          drawHistory(__h1, false);
+          add(el('div', 'note', 'Previous turn was recovered from a snapshot.'));
+          view.historyStale = true;  // as the live turn_end that carried snapshot_warning did
+          view.liveDirty = true;
+          setState({...view.state, busy:false, elsewhere:true});
+          maybeRefreshLive();
+        })()""")
+        p.wait_for('__fetchCalls===1 && liveRefresh===null', timeout=10)
+        assert p.eval('[view.replayed.length, view.liveDirty, view.historyStale,'
+                      ' log.innerText.includes("unseen note"), log.querySelectorAll(".note").length,'
+                      ' log.innerText.includes("recovered from a snapshot")]'
+                      ) == [3, True, True, False, 1, True]
+        p.eval("window.__fetchSeq=__s+1; show({type:'external', seq:__s+1, history:__h2, "
+               "state:{...view.state, busy:false, elsewhere:false}, done:false})")
+        p.wait_for('view.appliedSeq===__s+1 && !liveRefresh && !view.liveDirty', timeout=10)
+        assert p.eval('document.querySelectorAll("#log .note").length') == 1
+        assert p.eval('log.innerText.includes("unseen note")')
+        assert p.eval('view.replayed.length===4 && __fetchCalls===2')
+        assert not p.exceptions
+    finally:
+        p.eval('if (window.__origFetch) window.fetch=window.__origFetch; window.__origFetch=null; true')
+        httpd.shutdown()
+        httpd.server_close()

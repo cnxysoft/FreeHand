@@ -2100,14 +2100,15 @@ function liveWholePage(history) {
 
 // A snapshot at the same SSE sequence can still grow when a foreign writer appends to the journal. Unless it
 // equals the snapshot already represented by the page, prove that every rendered item in the returned suffix exists.
-// This deliberately accepts only plain completed turns; unusual endings keep their live nodes and wait for an append.
+// This DOM-only proof deliberately accepts only replies and tools without notes or receipts. Notes can also
+// come from live-only warnings, and matching them by count could mistake one for an unseen history event.
 function liveTailRendered(history, boundary) {
   const first = history.indexOf(history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n)));
   if (first < 0 || !boundary) return false;
   const suffix = history.slice(first), answers = suffix.filter((ev) => ev.type === "assistant");
-  const allowed = new Set(["user", "assistant", "tool", "thought", "turn_end", "finish", "shared", "compaction",
-    "changes", "context_edit"]);
+  const allowed = new Set(["user", "assistant", "tool", "thought", "turn_end", "finish"]);
   if (suffix.some((ev) => !allowed.has(ev.type) || (ev.type === "user" && ev.queued)
+    || (ev.type === "finish" && ev.summary.trim())
     || (ev.type === "tool" && ev.name === "request_user_input")
     || (ev.type === "turn_end" && !["replied", "done"].includes(ev.status)))) return false;
   const says = [], tools = [], auxiliary = [];
@@ -2119,10 +2120,9 @@ function liveTailRendered(history, boundary) {
     const aux = ".note, .ctx, .receipt, .say.finish";
     auxiliary.push(...(node.matches(aux) ? [node] : []), ...node.querySelectorAll(aux));
   }
-  const auxCount = suffix.filter((ev) => ["shared", "compaction", "changes", "context_edit"].includes(ev.type)
-    || (ev.type === "finish" && ev.summary.trim())).length;
-  return says.length === answers.length && says.every((node, i) => node.dataset.raw === answers[i].text)
-    && tools.length === suffix.filter((ev) => ev.type === "tool").length && auxiliary.length === auxCount;
+  return auxiliary.length === 0 && says.length === answers.length
+    && says.every((node, i) => node.dataset.raw === answers[i].text)
+    && tools.length === suffix.filter((ev) => ev.type === "tool").length;
 }
 
 function evictLiveTurns(history, older, previews) {
