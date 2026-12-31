@@ -1126,12 +1126,20 @@ class Handler(BaseHTTPRequestHandler):
             c = hub.controller(parts[2])
             mode = query.get("history")
             before = query.get("before", "") if mode in ("recent", "sent") else ""
+            turns = None
+            if "turns" in query:
+                raw = query["turns"]
+                if mode != "recent" or before or not raw.isascii() or not raw.isdigit():
+                    raise ApiError(400, "Invalid history page size.")
+                turns = int(raw)
+                if not 1 <= turns <= c.history_index.TURNS:
+                    raise ApiError(400, "Invalid history page size.")
             if before or mode == "sent":
                 if not re.fullmatch(r"[0-9]{1,12}:[0-9]{1,20}", before):
                     raise ApiError(400, "Invalid history cursor.")
-                page = c.history_index.page(c.dir, before, sent_only=mode == "sent")
+                page = c.history_index.page(c.dir, before, sent_only=mode == "sent", limit=turns)
             else:
-                page = c.opening_history(recent=mode == "recent")
+                page = c.opening_history(recent=mode == "recent", limit=turns)
             if page is None:
                 raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.", "history_changed")
             if before:
@@ -1266,7 +1274,9 @@ class Handler(BaseHTTPRequestHandler):
                     except queue.Empty:
                         event = None
                 if event:
-                    eid = f"id: {event['seq']}\n" if "seq" in event else ""
+                    # hello reports how far it has caught up; it is not itself one of those events. Advancing
+                    # Last-Event-ID before the missed events were sent would skip them if the socket dropped.
+                    eid = f"id: {event['seq']}\n" if "seq" in event and event["type"] != "hello" else ""
                     data = f"{eid}data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 else:
                     data = ": ping\n\n"
@@ -1482,7 +1492,7 @@ class Handler(BaseHTTPRequestHandler):
                 done = c.rewind(n, str(data.get("what")), force=data.get("force") is True)
                 # the message's images, for the input (or to send again): they stay in the session's folder
                 pictures = asked[0].get("pictures", []) if asked and done["conversation"] else []
-                return {**done, "pictures": pictures, "state": c.state(), "history": history(c.dir)}
+                return {**done, "pictures": pictures, "state": c.state(), "history": history(c.dir), "seq": c.seq}
             if action == "flag":
                 name = str(data.get("name"))
                 if name not in ("pinned", "archived"):

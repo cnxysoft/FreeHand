@@ -721,7 +721,9 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 :root[data-font="serif"] #next-question { font-family: Georgia, "Songti SC", serif; }
 @media (hover: none), (pointer: coarse) { #next-question kbd, .primary-nav kbd { display: none; } }
 /* the suggestion stands where the placeholder does; the placeholder itself stays, in whichever language it is */
-#input-wrap:has(> #next-question:not([hidden])) > #input::placeholder { color: transparent; }
+/* suggestions.js links the input to that text with aria-describedby only while the hint is shown; keying on
+   the same attribute avoids a :has() style dependency on the composer. */
+#input[aria-describedby~="next-question-text"]::placeholder { color: transparent; }
 #input:focus { outline: none; }
 #input::placeholder { color: var(--faint); }
 #composer .bar { display: flex; align-items: flex-end; gap: 6px; margin-left: -8px; min-width: 0; }

@@ -100,8 +100,9 @@ class HistoryIndex:
     """
     LINES = 420
     BYTES = 512 * 1024
-    # Small enough that the browser keeps a bounded live page. The earlier button pages through the rest.
-    TURNS = 8
+    # History pages and input recall read in comfortable batches; the live page selects its own smaller window.
+    TURNS = 32
+    LIVE_TURNS = 8
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -148,7 +149,8 @@ class HistoryIndex:
         if complete:
             self.stamp = stamp
 
-    def page(self, d: Path, before: str = "", *, sent_only: bool = False) -> dict[str, Any] | None:
+    def page(self, d: Path, before: str = "", *, sent_only: bool = False,
+             limit: int | None = None) -> dict[str, Any] | None:
         try:
             stream = (d / "log" / "journal.jsonl").open("rb")
         except FileNotFoundError:
@@ -164,7 +166,7 @@ class HistoryIndex:
                     return None  # the selected turn was rewound, not merely followed by more turns
                 stop = self.turns[end]
             first = max(0, end - 1)
-            while first > max(0, end - self.TURNS):
+            while first > max(0, end - (limit or self.TURNS)):
                 prev = self.turns[first - 1]
                 if stop.line - prev.line > self.LINES or stop.offset - prev.offset > self.BYTES:
                     break
@@ -413,12 +415,12 @@ class Controller:
                     continue  # a partial record is not visible to history either
         return False
 
-    def opening_history(self, recent: bool) -> dict[str, Any] | None:
+    def opening_history(self, recent: bool, limit: int | None = None) -> dict[str, Any] | None:
         # A reply can move from the live buffer to the journal while a page is being read. Retry that handoff,
         # not every text delta, and never hold the stream lock during disk I/O.
         for _ in range(3):
             size = self._journal_size()
-            page = self.history_index.page(self.dir) if recent else {"history": history(self.dir)}
+            page = self.history_index.page(self.dir, limit=limit) if recent else {"history": history(self.dir)}
             if page is None:
                 return None
             with self.lock:

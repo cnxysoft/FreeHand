@@ -423,3 +423,71 @@ def test_a_suggestion_leaves_the_placeholder_in_the_language_of_the_page(page):
     page.wait_for(f"!({GHOST})")
     page.eval("setInput(''); setState({...view.state, next_question: false}); grow()")
     assert page.eval("$('input').placeholder") == "问个问题" and not page.eval(hidden)
+
+
+def assert_placeholder_state(page, shown):
+    assert page.eval(GHOST) is shown
+    described = page.eval("$('input').getAttribute('aria-describedby')")
+    assert described == ("next-question-text" if shown else None)
+    assert page.eval("getComputedStyle($('input'), '::placeholder').color === 'rgba(0, 0, 0, 0)'") is shown
+    if shown:
+        assert page.eval("document.getElementById($('input').getAttribute('aria-describedby')) "
+                         "=== $('next-question-text')")
+        assert page.eval("$('next-question-text').textContent") == "Add a regression test"
+
+
+def test_placeholder_and_description_follow_suggestion_state_through_edits_ime_busy_and_attachments(page):
+    page.eval("$('input').placeholder = '问个问题'")          # as the page sets it once it knows the language
+    setup(page)
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+    theme = page.eval("document.documentElement.dataset.theme || 'system'")
+    for variant in ("light", "dark"):
+        page.eval(f"applyTheme({json.dumps(variant)})")
+        assert_placeholder_state(page, True)
+    page.eval(f"applyTheme({json.dumps(theme)})")
+
+    page.call("Input.insertText", {"text": "my own question"})
+    page.wait_for(f"!({GHOST})")
+    assert_placeholder_state(page, False)
+    page.eval("$('input').select(); document.execCommand('delete')")
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+
+    ui.key(page, "ArrowRight")
+    assert page.eval("$('input').value") == "Add a regression test"
+    assert_placeholder_state(page, False)
+    page.eval("$('input').select(); document.execCommand('delete')")
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+
+    ui.key(page, "Escape")
+    assert_placeholder_state(page, False)
+
+    page.eval("setInput(''); grow(); setState({...view.state,suggestion_turn:'ime'})")
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+    page.eval("$('input').dispatchEvent(new Event('compositionstart'))")
+    assert_placeholder_state(page, False)
+    page.eval("setState({...view.state})")
+    assert_placeholder_state(page, False)
+    page.eval("$('input').dispatchEvent(new Event('compositionend'))")
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+
+    page.eval("setState({...view.state,busy:true})")
+    assert_placeholder_state(page, False)
+    page.eval("setState({...view.state,busy:false,suggestion_turn:'after-busy'})")
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+
+    page.eval("view.files.push({name:'test.txt',text:'contents'}); drawThumbs()")
+    assert_placeholder_state(page, False)
+    page.eval("view.files = []; drawThumbs(); setState({...view.state,suggestion_turn:'after-files'})")
+    page.wait_for(GHOST)
+    assert_placeholder_state(page, True)
+
+    page.eval("setState({...view.state,next_question:false})")
+    assert_placeholder_state(page, False)
+    page.eval("clearSession()")
+    assert_placeholder_state(page, False)

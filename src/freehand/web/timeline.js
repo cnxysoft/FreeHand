@@ -251,5 +251,5 @@ function conversationTimeline(log, beforeJump, loadThrough) {
   log.addEventListener("load", schedule, true);
   log.addEventListener("toggle", schedule, true);
   schedule();
-  return { refresh };
+  return { refresh, cancelJump };
 }

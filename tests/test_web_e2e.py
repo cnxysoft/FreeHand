@@ -671,8 +671,8 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
 
 def test_web_e2e_live_turns_stay_in_a_bounded_history_window(tmp_path, isolated_home, chrome_page):
     """A completed live turn evicts older page nodes in place while the earlier button reaches the rest."""
-    history_page = control.HistoryIndex.TURNS
-    assert history_page <= 32
+    history_page = control.HistoryIndex.LIVE_TURNS
+    assert 1 < history_page <= control.HistoryIndex.TURNS
     httpd, hub = server.make_server(tmp_path, 0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
@@ -706,10 +706,12 @@ def test_web_e2e_live_turns_stay_in_a_bounded_history_window(tmp_path, isolated_
         for i in range(history_page):
             live_turn(i)
 
-        # Exactly one server page: there is nothing to evict yet, and the next idle turn retries the trim.
-        chrome_page.wait_for(f"view.liveCount === {history_page - 1}"
+        # All of the live page is mounted. There is nothing older yet, so the snapshot confirms it without a rebuild.
+        chrome_page.wait_for(f"view.liveCount === 0 && view.appliedSeq !== null"
                              f" && document.querySelectorAll('.you').length === {history_page}")
         assert chrome_page.eval("!document.querySelector('.earlier')")
+        chrome_page.wait_for("Boolean(document.querySelector('.timeline-mark[data-start=\"0\"]'))")
+        chrome_page.eval("window.__oldMark = document.querySelector('.timeline-mark[data-start=\"0\"]')")
         chrome_page.eval("window.__gone = document.querySelector('.you[data-n=\"0\"]');"
                          "window.__kept = document.querySelector('.you[data-n=\"1\"]')")
 
@@ -721,20 +723,22 @@ def test_web_e2e_live_turns_stay_in_a_bounded_history_window(tmp_path, isolated_
         assert chrome_page.eval("!window.__gone.isConnected")
         assert chrome_page.eval("document.querySelector('.earlier').previews.length === 1")
         assert chrome_page.eval(f"view.replayed.length === {history_page * 3}")  # only complete retained turns
-        assert chrome_page.eval("view.sent.includes('synthetic question 0') && view.userMessages.has('turn:0')")
+        assert chrome_page.eval("!view.sent.includes('synthetic question 0') && !view.userMessages.has('turn:0')")
+        assert chrome_page.eval("view.sent.includes('synthetic question 8') && view.userMessages.has('turn:8')")
 
         # The timeline's turn index is rebuilt, not left pointing at the detached turns it held by position.
-        chrome_page.wait_for("Boolean(document.querySelector('.timeline-mark[data-start=\"0\"]'))")
+        chrome_page.wait_for("Boolean(document.querySelector('.timeline-mark[data-start=\"0\"]'))"
+                             " && document.querySelector('.timeline-mark[data-start=\"0\"]') !== window.__oldMark")
+        assert chrome_page.eval("!window.__oldMark.isConnected")
         chrome_page.eval("document.querySelector('.timeline-mark[data-start=\"0\"]').click()")
         chrome_page.wait_for("document.activeElement?.dataset.n === '0'"
                              " && document.getElementById('log').textContent.includes('reply 0')")
         assert chrome_page.eval(f"window.__kept.isConnected"
                                 f" && document.querySelectorAll('.you').length === {history_page + 1}")
         chrome_page.eval("toBottom()")
-        for i in range(history_page + 1, history_page * 2 + 1):
+        for i in range(history_page + 1, history_page * 2):
             live_turn(i)
-            if i == history_page + 1:
-                chrome_page.eval("window.__keptNext = document.querySelector('.you[data-n=\"9\"]')")
+        chrome_page.eval(f"window.__keptNext = document.querySelector('.you[data-n=\"{history_page + 1}\"]')")
 
         # The next automatic trim keeps the newest nodes and puts the older turns back behind an earlier button.
         trimmed = chrome_page.eval(f"""new Promise((resolve) => {{
@@ -748,21 +752,58 @@ def test_web_e2e_live_turns_stay_in_a_bounded_history_window(tmp_path, isolated_
             check();
         }})""")
         assert trimmed
-        assert chrome_page.eval("window.__keptNext === document.querySelector('.you[data-n=\"9\"]')"
+        assert chrome_page.eval(f"window.__keptNext === document.querySelector('.you[data-n=\"{history_page + 1}\"]')"
                                 " && window.__keptNext.isConnected")
         assert chrome_page.eval("!window.__kept.isConnected")
         assert chrome_page.eval("!document.getElementById('log').textContent.includes('reply 0')")
-        assert chrome_page.eval(f"document.querySelector('.earlier').previews.length === {history_page + 1}")
+        assert chrome_page.eval(f"document.querySelector('.earlier').previews.length === {history_page}")
 
-        # The earlier button still reaches the rest, one server page at a time.
-        chrome_page.eval("document.querySelector('.earlier').click()")
-        chrome_page.wait_for(f"document.getElementById('log').textContent.includes('reply {history_page}')")
-        assert chrome_page.eval("Boolean(document.querySelector('.earlier'))")
-        assert chrome_page.eval("!document.getElementById('log').textContent.includes('reply 0')")
+        # Loading earlier is explicit, bounded by the server page, and leaves the retained DOM in place.
         chrome_page.eval("document.querySelector('.earlier').click()")
         chrome_page.wait_for("document.getElementById('log').textContent.includes('reply 0')")
+        assert chrome_page.eval("!document.querySelector('.earlier')")
         assert chrome_page.eval("view.liveCount === 0 && window.__keptNext.isConnected")
-        assert len(journal.read_text(encoding="utf-8").splitlines()) == (history_page * 2 + 1) * 3
+        assert len(journal.read_text(encoding="utf-8").splitlines()) == history_page * 2 * 3
+        assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
+        assert not chrome_page.console_errors, f"Console errors: {chrome_page.console_errors}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+def test_web_e2e_another_writer_also_folds_the_live_window(tmp_path, isolated_home, chrome_page):
+    """The journal watcher is a supported writing path too; its full history must not bypass the live window."""
+    history_page = control.HistoryIndex.LIVE_TURNS
+    httpd, hub = server.make_server(tmp_path, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        journal = c.dir / "log" / "journal.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        chrome_page.navigate(f"{server.address(httpd, hub)}#{c.dir.name}")
+        chrome_page.wait_for("document.querySelectorAll('.you').length === 0 && Boolean(view.state)"
+                             " && view.stream?.readyState === 1")
+        # This writes like a second CLI or window would. It deliberately never calls c.mine() or emits locally.
+        for i in range(history_page + 3):
+            with journal.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": 1700000000.0 + i * 3, "kind": "user",
+                                    "text": f"outside question {i}"}) + "\n")
+                f.write(json.dumps({"ts": 1700000001.0 + i * 3, "kind": "assistant",
+                                    "text": f"outside reply {i} with **bold** and `code`\n"}) + "\n")
+                f.write(json.dumps({"ts": 1700000002.0 + i * 3, "kind": "turn_end"}) + "\n")
+            shown = min(i + 1, history_page)
+            older_available = str(i + 1 > history_page).lower()
+            chrome_page.wait_for(f"document.getElementById('log').textContent.includes('outside reply {i}')"
+                                 f" && view.liveDirty === false && document.querySelectorAll('.you').length === {shown}"
+                                 f" && Boolean(document.querySelector('.earlier')) === {older_available}", timeout=10)
+            if i == history_page:
+                chrome_page.eval(f"window.__outsideKept = document.querySelector('.you[data-n=\"{i}\"]')")
+        assert chrome_page.eval(f"window.__outsideKept === document.querySelector('.you[data-n=\"{history_page}\"]')"
+                                " && window.__outsideKept.isConnected")
+        assert chrome_page.eval("document.querySelector('.earlier').previews.length === 3")
+        assert chrome_page.eval("!view.sent.includes('outside question 0')")
+        assert chrome_page.eval("view.sent.includes('outside question 10')")
+        assert chrome_page.eval("!view.userMessages.has('turn:0') && view.userMessages.has('turn:10')")
         assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
         assert not chrome_page.console_errors, f"Console errors: {chrome_page.console_errors}"
     finally:

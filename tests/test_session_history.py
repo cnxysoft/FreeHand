@@ -149,3 +149,32 @@ def test_oversized_turn_stays_whole_and_incomplete_result_is_retried(tmp_path):
     page = index.page(tmp_path)
     assert page['history'][-1]['done']
     assert index.page(tmp_path, page['older'])['history'] + page['history'] == control.history(tmp_path)
+
+def test_recent_page_size_is_explicit_and_only_for_the_opening_page(client, tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    (d / 'log').mkdir(exist_ok=True)
+    total = control.HistoryIndex.LIVE_TURNS + 3
+    for i in range(total):
+        append(d, dict(kind='user', text=f'Question {i}'), dict(kind='assistant', text=f'Answer {i}'))
+    base = f'/api/sessions/{d.name}'
+    size = control.HistoryIndex.LIVE_TURNS
+    status, page = client.request(f'{base}?history=recent&turns={size}')
+    assert status == 200
+    assert [e['text'] for e in page['history'] if e['type'] == 'user'] == [
+        f'Question {i}' for i in range(total - size, total)]
+    assert len(page['previews']) == total - size and page['older']
+    assert page['history'] == control.history(d)[-len(page['history']):]
+    # Older pages and the sent-only list have their own fixed cap; a size cannot smuggle in another mode.
+    cursor = page['older']
+    for url in (f'{base}?history=recent&turns={size}&before={cursor}', f'{base}?history=sent&turns={size}',
+                f'{base}?turns={size}', f'{base}?history=recent&before={cursor}&turns={size}'):
+        assert client.request(url)[0] == 400
+    for bad in ('0', str(control.HistoryIndex.TURNS + 1), '-1', '+1', '1.5', 'abc', '%C2%B2'):
+        assert client.request(f'{base}?history=recent&turns={bad}')[0] == 400, bad
+    status, older = client.request(f'{base}?history=recent&before={cursor}')
+    assert status == 200 and older['older'] is None
+    assert older['history'] + page['history'] == control.history(d)
+    # The normal opening page keeps its existing default rather than silently inheriting the small live window.
+    status, default = client.request(f'{base}?history=recent')
+    assert status == 200 and len([e for e in default['history'] if e['type'] == 'user']) == total
+    assert client.request(base)[1]['history'] == control.history(d)

@@ -92,7 +92,7 @@ const view = {
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], sidebar: null,
-  liveCount: 0, liveStamp: 0,
+  liveCount: 0, liveStamp: 0, appliedSeq: null, liveDirty: false,
   asks: new Map(),                 // what each request that did not wait asked, by its id: see lateReply
   busyIds: null, changes: null, retry: null, retryTimer: null, retrySettle: null, callNodes: new Set(),
   assetTicket: "", assetTimer: null,
@@ -773,6 +773,7 @@ const syncLatest = () => {
 let lastScrollTop = 0;                                // where the page last put it, or the person did
 const toBottom = () => {
   if (view.replaying) return;                       // measuring every appended step forces layout of the growing log
+  timelineNav?.cancelJump();
   view.stuck = true;
   view.unseenContent = false;
   log.scrollTop = log.scrollHeight;
@@ -1500,6 +1501,7 @@ function sentFileList(files, remove) {
 const IMAGE_ONLY_TEXT = "(see the image)";
 function userNode(ev) {
   const node = el("div", "you" + (ev.queued ? " queued" : ""));
+  node.dataset.raw = ev.text;                        // Lets a journal snapshot be matched to the live node it repeats.
   if (ev.queued) node.append(el("span", "tag", "Sent while the model worked"));
   const message = splitMessageFiles(ev.text);
   const hasImages = ev.pics?.length || ev.pictures?.length || ev.images;
@@ -1956,9 +1958,15 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
-  if (!view.replaying) view.liveStamp += 1;
+  if (!view.replaying) {
+    view.liveStamp += 1;
+    // hello without a snapshot reports the seq after missed events, which have not been shown yet.
+    if (ev.type !== "hello" && Number.isSafeInteger(ev.seq)) view.appliedSeq = Math.max(view.appliedSeq ?? 0, ev.seq);
+  }
   // A live stream can change the log independently of the last journal snapshot.
-  if (!view.replaying && !["external", "hello", "idle", "flags", "suggestion"].includes(ev.type)) view.replayed = null;
+  if (!view.replaying && !["external", "hello", "idle", "flags", "suggestion"].includes(ev.type)) {
+    view.liveDirty = true;
+  }
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -1983,7 +1991,7 @@ function show(ev) {
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
   // Wait for an idle boundary. Starting a background read when the user event bumps the count sees the
   // previous idle state, then every delta makes that read stale before the turn has finished.
-  if (!view.replaying && (ev.type === "turn_end" || ev.type === "idle")) maybeRefreshLive();
+  if (!view.replaying) maybeRefreshLive();
 }
 
 // The open page has to stay a window, not a copy of the whole journal. At the server's recent-page turn
@@ -1991,11 +1999,36 @@ function show(ev) {
 // whole page here made Chromium retain native memory and slow down even after every old node was collected.
 const LIVE_TURNS = 8;
 let liveRefresh = null;
+const liveMessageKey = (ev) => !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
+  : Number.isSafeInteger(ev.seq) ? `event:${ev.seq}` : null;
+// Loading earlier turns grows the transcript on purpose; only a new live event asks for the live window to fold.
+const liveRefreshWanted = () => view.liveDirty;
+const liveSearching = () => !$("findbar").hidden && Boolean($("findtext").value);
+const sameUser = (node, ev) => node.classList.contains("queued") === Boolean(ev.queued)
+  && (ev.queued || node.dataset.n === String(ev.n)) && node.dataset.raw === ev.text;
+
+// The page is changed only if its live rows are exactly the journal turns the response carries. The common
+// prefix may be older loaded pages; only the rows from the first returned turn to the end are part of the snapshot.
+function liveBoundary(history) {
+  const first = history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n));
+  if (!first) return null;
+  const expected = history.slice(history.indexOf(first)).filter((ev) => ev.type === "user");
+  const rows = [...log.querySelectorAll(":scope > .you")];
+  const at = rows.findIndex((node) => !node.classList.contains("queued") && node.dataset.n === String(first.n));
+  if (at < 0) return null;
+  const actual = rows.slice(at);
+  if (actual.length !== expected.length || actual.some((node, i) => !sameUser(node, expected[i]))) return null;
+  return rows[at];
+}
+
+function liveWholePage(history) {
+  const expected = history.filter((ev) => ev.type === "user");
+  const actual = [...log.querySelectorAll(":scope > .you")];
+  return actual.length === expected.length && actual.every((node, i) => sameUser(node, expected[i]));
+}
 
 function evictLiveTurns(history, older, previews) {
-  const first = history.find((ev) => ev.type === "user" && !ev.queued && Number.isSafeInteger(ev.n));
-  const boundary = first && [...log.children].find((node) => node.matches(".you:not(.queued)")
-    && node.dataset.n === String(first.n));
+  const boundary = liveBoundary(history);
   if (!boundary) return false;
   for (let node = log.firstChild; node && node !== boundary;) {
     const next = node.nextSibling;
@@ -2005,11 +2038,16 @@ function evictLiveTurns(history, older, previews) {
   if (older) log.prepend(earlierButton(older, previews));
   view.replayed = history;
   view.liveCount = 0;
+  view.liveDirty = false;
   view.callNodes = new Set([...view.callNodes].filter((node) => node.isConnected));
+  // Recall reads the messages on screen first, then asks the server for earlier batches by cursor. Old pages
+  // loaded for browsing must not be appended here again on every visit: that list would grow with every page.
+  view.sent = [];
+  view.userMessages = new Set();
   for (const ev of history) {
     if (ev.type !== "user") continue;
-    const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
-      : Number.isSafeInteger(ev.seq) ? `event:${ev.seq}` : null;
+    view.sent.push(ev.text);
+    const key = liveMessageKey(ev);
     if (key !== null) view.userMessages.add(key);
   }
   timelineNav.refresh();                               // This state indexes old nodes by position, not identity.
@@ -2019,31 +2057,37 @@ function evictLiveTurns(history, older, previews) {
 }
 
 function maybeRefreshLive() {
-  if (!view.liveCount || view.liveCount < LIVE_TURNS || view.replaying || !view.session || !view.state
-      || atWork(view.state) || !nearBottom() || view.retry || view.sending || view.editing || view.text
-      || view.tool || view.paced.size || view.waiting.length || view.stream?.readyState !== 1) return;
+  const ready = () => !view.replaying && view.session && view.state && !view.state.busy && nearBottom()
+    && !view.retry && !view.sending && !view.editing && !view.text && !view.tool && !view.paced.size
+    && !view.waiting.length && view.stream?.readyState === 1 && backlog.at < 0 && !liveSearching()
+    && liveRefreshWanted();
+  if (!ready()) return;
   if (liveRefresh?.load === sessionLoad) return;
   const load = sessionLoad, id = view.session, stream = view.stream, stamp = view.liveStamp;
   const token = liveRefresh = { load };
   const safe = () => load === sessionLoad && view.session === id && view.stream === stream
-    && view.liveStamp === stamp && !view.replaying && !atWork(view.state) && nearBottom() && !view.retry
-    && !view.sending && !view.editing && !view.text && !view.tool && !view.paced.size
-    && !view.waiting.length && view.liveCount >= LIVE_TURNS;
+    && view.liveStamp === stamp && ready();
   void (async () => {
-    let retry = false, failed = false;
+    let retry = false, failed = false, ahead = false;
     try {
-      const data = await api(`/api/sessions/${id}?history=recent`);
+      const data = await api(`/api/sessions/${id}?history=recent&turns=${LIVE_TURNS}`);
       if (liveRefresh === token && safe()) {
-        if (!Array.isArray(data.history) || !data.state) {
+        if (!Array.isArray(data.history) || !data.state || !Number.isSafeInteger(data.seq)) {
           failed = true;                              // Do not spin on an unexpected answer; a later turn can retry.
-        } else {
-          if (!data.older) {
-            // The server still has only this page: try again after the next idle turn.
-            view.liveCount = LIVE_TURNS - 1;
-          } else if (!evictLiveTurns(data.history, data.older, data.previews || [])) {
-            drawHistory(data.history, atWork(data.state), data.older, data.previews, false);
-          }
-          setState(data.state);
+        } else if (data.seq > (view.appliedSeq ?? 0)) {
+          // The journal may already contain a user echo or reply that the SSE stream has not delivered yet.
+          // Applying that snapshot would mark unseen messages as rendered and swallow their live echo.
+          ahead = true;
+        } else if (data.seq === view.appliedSeq) {
+          if (!data.older && liveWholePage(data.history)) {
+            // All server turns are on screen (the stream is caught up to data.seq); this is an exact baseline.
+            view.replayed = data.history;
+            view.liveCount = 0;
+            view.liveDirty = false;
+            setState(data.state);
+          } else if (data.older && evictLiveTurns(data.history, data.older, data.previews || [])) {
+            setState(data.state);
+          } else failed = true;                         // Do not replace live nodes, selection or disclosures.
         }
       }
     } catch {
@@ -2051,8 +2095,7 @@ function maybeRefreshLive() {
       // A failed background refresh leaves the current page in place; a later idle turn can try again.
     } finally {
       if (liveRefresh === token) liveRefresh = null;
-      retry = !failed && load === sessionLoad && view.liveCount >= LIVE_TURNS && !view.replaying
-        && Boolean(view.state) && !atWork(view.state) && nearBottom();
+      retry = !failed && !ahead && load === sessionLoad && ready();
     }
     if (retry) setTimeout(maybeRefreshLive, 0);       // An event during the read made that snapshot stale.
   })();
@@ -2290,8 +2333,12 @@ function showEvent(ev) {
       break;
     case "external": {                                // another Freehand process works on this session
       if (view.replaying) break;
+      // Append the other writer's new events to the retained page, then reconcile that page with the server.
+      // The watcher still carries the whole journal for older servers; it no longer becomes the live DOM.
       followHistory(ev.history, atWork(ev.state));
+      if (Number.isSafeInteger(ev.seq)) view.liveDirty = true;
       setState(ev.state);
+      maybeRefreshLive();
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
       refreshChanged();
@@ -2571,6 +2618,7 @@ function followHistory(history, busy) {
 function drawHistory(history, busy = false, older = null, previews = [], arriving = true) {
   view.replayed = history;
   view.liveCount = 0;
+  view.liveDirty = false;
   backlog.at = -1;
   clearTimeout(view.retryTimer);
   clearTimeout(view.retrySettle);
@@ -4680,7 +4728,7 @@ function clearSession(loading = false, going = null) {
   clearTimeout(view.retrySettle);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null, replayed: null,
     text: null, tool: null, group: null, waiting: [],
-    liveCount: 0, liveStamp: 0,
+    liveCount: 0, liveStamp: 0, appliedSeq: null, liveDirty: false,
                        userMessages: new Set(), sent: [], workDescription: "", asks: new Map() });
   bringDraft();
   setWorking(false);
@@ -4730,6 +4778,7 @@ function restoreFollowups(events, opened = false) {
 
 function drawOpening(data, opened = false) {
   setState(null);
+  view.appliedSeq = Number.isSafeInteger(data.seq) ? data.seq : null;
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
   if (data.returned?.length) restoreFollowups(data.returned, opened);
@@ -6753,6 +6802,8 @@ const rewind = guard(async (n, text) => {
   if (!choice || !current()) return;
   const done = await api(`/api/sessions/${id}/rewind`, { n, what: choice.what, force: choice.force });
   if (!current()) return;
+  view.appliedSeq = Number.isSafeInteger(done.seq) ? done.seq : null;
+  view.liveStamp += 1;                              // A read begun before the rewind must not restore the old history.
   if (done.conversation) drawHistory(done.history);
   setState(done.state);
   if (done.text) restoreUserMessage(done.text);
@@ -7636,7 +7687,7 @@ for (const node of [log, $("drawer-body")]) {
 }
 log.addEventListener("scroll", followScroll);
 initPanelResize();
-const timelineNav = conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
+var timelineNav = conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
 for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
   const button = event.target.closest("[data-copy], [data-wrap], [data-md-view]");
   if (!button) return;
@@ -7996,8 +8047,9 @@ function closeFind() {
   finder.ranges = [];
   if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
   input.focus();
+  maybeRefreshLive();                               // Search holds the window still so its ranges stay on screen.
 }
-$("findtext").addEventListener("input", () => { finder.at = 0; findMatches(); });
+$("findtext").addEventListener("input", () => { finder.at = 0; findMatches(); maybeRefreshLive(); });
 $("findtext").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
   if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeFind(); }
