@@ -92,7 +92,7 @@ const view = {
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], sidebar: null,
-  liveCount: 0, liveStamp: 0, appliedSeq: null, liveDirty: false,
+  liveCount: 0, liveStamp: 0, appliedSeq: null, liveDirty: false, historyStale: false,
   asks: new Map(),                 // what each request that did not wait asked, by its id: see lateReply
   busyIds: null, changes: null, retry: null, retryTimer: null, retrySettle: null, callNodes: new Set(),
   assetTicket: "", assetTimer: null,
@@ -1966,6 +1966,7 @@ function show(ev) {
   // A live stream can change the log independently of the last journal snapshot.
   if (!view.replaying && !["external", "hello", "idle", "flags", "suggestion"].includes(ev.type)) {
     view.liveDirty = true;
+    view.historyStale = true;
   }
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
@@ -2039,6 +2040,7 @@ function evictLiveTurns(history, older, previews) {
   view.replayed = history;
   view.liveCount = 0;
   view.liveDirty = false;
+  view.historyStale = false;
   view.callNodes = new Set([...view.callNodes].filter((node) => node.isConnected));
   // Recall reads the messages on screen first, then asks the server for earlier batches by cursor. Old pages
   // loaded for browsing must not be appended here again on every visit: that list would grow with every page.
@@ -2084,6 +2086,7 @@ function maybeRefreshLive() {
             view.replayed = data.history;
             view.liveCount = 0;
             view.liveDirty = false;
+            view.historyStale = false;
             setState(data.state);
           } else if (data.older && evictLiveTurns(data.history, data.older, data.previews || [])) {
             setState(data.state);
@@ -2596,8 +2599,24 @@ function appendHistory(history, busy) {
     view.workDescription = toolDescription(result.args) || view.workDescription;
     if (result.at) view.clock = result.at * 1000;
   }
+  // Local streaming changed the rendered log without advancing this snapshot. Keep those nodes, but do
+  // not replay them from the watcher's journal again. An unseen non-queued user turn is the first event
+  // that belongs to the other writer rather than to the live turn already on screen.
+  if (view.historyStale) {
+    if (view.tool || view.paced.size || view.text) return false;
+    const shown = new Set([...log.querySelectorAll(":scope > .you:not(.queued)")].map((node) => node.dataset.n));
+    const start = history.findIndex((ev, i) => i >= previous.length && ev.type === "user" && !ev.queued
+      && Number.isSafeInteger(ev.n) && !shown.has(String(ev.n)));
+    if (start < 0) return false;
+    replay(history.slice(start), busy, log);
+    view.replayed = history;
+    view.historyStale = false;
+    if (busy) { ensureLive(); foldLive(); }
+    return true;
+  }
   replay(history.slice(previous.length), busy, log);
   view.replayed = history;
+  view.historyStale = false;
   if (busy) { ensureLive(); foldLive(); }
   return true;
 }
@@ -2619,6 +2638,7 @@ function drawHistory(history, busy = false, older = null, previews = [], arrivin
   view.replayed = history;
   view.liveCount = 0;
   view.liveDirty = false;
+  view.historyStale = false;
   backlog.at = -1;
   clearTimeout(view.retryTimer);
   clearTimeout(view.retrySettle);
@@ -4728,7 +4748,7 @@ function clearSession(loading = false, going = null) {
   clearTimeout(view.retrySettle);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null, replayed: null,
     text: null, tool: null, group: null, waiting: [],
-    liveCount: 0, liveStamp: 0, appliedSeq: null, liveDirty: false,
+    liveCount: 0, liveStamp: 0, appliedSeq: null, liveDirty: false, historyStale: false,
                        userMessages: new Set(), sent: [], workDescription: "", asks: new Map() });
   bringDraft();
   setWorking(false);
